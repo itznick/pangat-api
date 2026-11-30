@@ -30,7 +30,7 @@ Legend: ☐ = to do · record result and date beside each line.
 ☐ **Backup first** of the staging database (`docs/staging/backup_restore_check.sh`). Keep the file and its sha256.
 ☐ **Schema drift check** (read-only). Dump production's *schema only* (a person with access runs `scripts/schema/dump-schema.sh`), then:
 ```bash
-scripts/schema/compare-schema.sh <production_schema.sql> docs/schema/reference_schema_after_021.sql
+scripts/schema/compare-schema.sh <production_schema.sql> docs/schema/reference_schema_after_022.sql
 ```
 Expected: differences are understood. Anything unexpected is reviewed *before* migrating. This is the evidence the baseline strategy (`docs/SCHEMA_BASELINE_STRATEGY.md`) is waiting for.
 ☐ **Rehearse migrations 018 to 021 on a copy** of staging data (apply twice; second run changes nothing):

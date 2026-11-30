@@ -67,7 +67,7 @@ jobs:
         continue-on-error: true
         run: |
           scripts/schema/dump-schema.sh /tmp/ci_schema.sql
-          scripts/schema/compare-schema.sh /tmp/ci_schema.sql docs/schema/reference_schema_after_021.sql
+          scripts/schema/compare-schema.sh /tmp/ci_schema.sql docs/schema/reference_schema_after_022.sql
       - name: API log (on failure)
         if: failure()
         run: tail -200 api-ci.log || true

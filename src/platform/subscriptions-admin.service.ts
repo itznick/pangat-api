@@ -137,6 +137,9 @@ export class SubscriptionsAdminService {
     if (plan.maxStaffPerOutlet !== -1 && usage.maxStaffInAnOutlet > plan.maxStaffPerOutlet) over.push(`${usage.maxStaffInAnOutlet} staff in one outlet (plan allows ${plan.maxStaffPerOutlet})`);
     if (over.length) throw new BadRequestException(`Cannot move to ${plan.name}: the restaurant currently has ${over.join(', ')}. Reduce usage first.`);
 
+    if (sub.source === 'GATEWAY' && sub.razorpaySubscriptionId) {
+      throw new BadRequestException('This restaurant pays through Razorpay, so changing the plan here would not change what the card is charged. Ask the owner to switch plans from Plan & billing (the old subscription is stopped automatically), or cancel their subscription here and grant a plan by hand.');
+    }
     const direction = monthly(plan) > monthly(sub.plan) ? 'UPGRADE' : monthly(plan) < monthly(sub.plan) ? 'DOWNGRADE' : 'CHANGE';
     const from = sub.plan.code;
     sub.planId = plan.id;
@@ -185,6 +188,7 @@ export class SubscriptionsAdminService {
     const { org, sub } = await this.load(orgId);
     if (!sub) throw new BadRequestException('This restaurant has no subscription');
     if ([SubscriptionStatus.CANCELLED, SubscriptionStatus.EXPIRED].includes(sub.status) && dto.immediate) throw new BadRequestException('This subscription has already ended');
+    await this.subs.detachGateway(sub, !dto.immediate); // stop the card being charged: now for an immediate cancel, at period end for a scheduled one
     if (dto.immediate) {
       sub.status = SubscriptionStatus.CANCELLED;
       sub.currentPeriodEnd = new Date();
@@ -211,6 +215,7 @@ export class SubscriptionsAdminService {
     if (!sub) throw new BadRequestException('This restaurant has no subscription');
     const plan = dto.planCode ? await this.planBy(dto.planCode) : sub.plan;
     const now = new Date();
+    await this.subs.detachGateway(sub);
     sub.planId = plan.id;
     sub.plan = plan;
     sub.status = SubscriptionStatus.ACTIVE;

@@ -72,6 +72,20 @@ export class OrganizationSubscription {
   @Column({ name: 'assigned_by', type: 'varchar', length: 120, nullable: true })
   assignedBy: string | null;
 
+  /** Recurring price actually charged each cycle, before GST. Null = the plan's own price (no coupon in force). */
+  @Column({ name: 'effective_base_paise', type: 'bigint', nullable: true, transformer: { to: (v: number | null) => v, from: (v: string | null) => (v === null || v === undefined ? null : Number(v)) } })
+  effectiveBasePaise: number | null;
+
+  @Column({ name: 'coupon_id', type: 'uuid', nullable: true })
+  couponId: string | null;
+
+  @Column({ name: 'coupon_code', type: 'varchar', length: 40, nullable: true })
+  couponCode: string | null;
+
+  /** Discounted payments still to come (null with a coupon = forever). */
+  @Column({ name: 'coupon_cycles_remaining', type: 'int', nullable: true })
+  couponCyclesRemaining: number | null;
+
   @Column({ name: 'cancelled_at', type: 'timestamptz', nullable: true })
   cancelledAt: Date | null;
 

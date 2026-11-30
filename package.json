@@ -30,6 +30,7 @@
     "test:pilot-acceptance": "node --test --test-concurrency=1 test/pilot-acceptance.e2e.test.mjs",
     "test:pilot-roles": "node --test --test-concurrency=1 test/pilot-roles.e2e.test.mjs",
     "test:commercial": "node --test --test-concurrency=1 test/commercial-plans.e2e.test.mjs",
+    "test:razorpay": "node --test --test-concurrency=1 test/razorpay-checkout.e2e.test.mjs",
     "test:compliance": "node --test --test-concurrency=1 test/compliance.e2e.test.mjs"
   },
   "dependencies": {

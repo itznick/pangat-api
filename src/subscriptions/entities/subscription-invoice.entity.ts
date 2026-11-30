@@ -133,6 +133,13 @@ export class SubscriptionInvoice {
   })
   igstAmountPaise: number;
 
+  /** List price minus the taxable value, when a coupon was applied (paise). base_amount is the discounted, taxable value. */
+  @Column({ name: 'discount_amount_paise', type: 'bigint', default: 0, transformer: decimalTransformer })
+  discountAmountPaise: number;
+
+  @Column({ name: 'coupon_code', type: 'varchar', length: 40, nullable: true })
+  couponCode: string | null;
+
   @Column({ name: 'state_code', type: 'varchar', length: 10, nullable: true })
   stateCode: string | null;
 

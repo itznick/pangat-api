@@ -18,6 +18,10 @@ import {
 import { Type } from 'class-transformer';
 import { IsInt, IsNotEmpty, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { SubscriptionsService } from './subscriptions.service.js';
+import { CheckoutService } from './checkout.service.js';
+import { CouponsService } from './coupons.service.js';
+import { CreateCouponDto, QuoteDto, UpdateCouponDto, VerifyCheckoutDto } from './dto/coupon.dto.js';
+import { Throttle } from '@nestjs/throttler';
 import { CreatePlanDto } from './dto/create-plan.dto.js';
 import { UpdatePlanDto } from './dto/update-plan.dto.js';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
@@ -72,6 +76,8 @@ export class SubscriptionsController {
   constructor(
     private readonly subscriptionsService: SubscriptionsService,
     private readonly platformAudit: PlatformAuditService,
+    private readonly checkout: CheckoutService,
+    private readonly coupons: CouponsService,
   ) {}
 
   /**
@@ -114,6 +120,53 @@ export class SubscriptionsController {
       payload,
     );
     return withMessage(result, 'Webhook processed successfully');
+  }
+
+  // ── Online payment (Razorpay Subscriptions). Owner only; the amount is ALWAYS computed on the server ───────────
+  /** Is online payment switched on, and the public key the payment window needs. Never returns a secret. */
+  @Get('checkout/config')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(StaffRole.SUPER_OWNER, StaffRole.STORE_MANAGER)
+  async checkoutConfig() {
+    return withMessage(this.checkout.config(), 'Checkout configuration');
+  }
+
+  /** What the owner would pay for a plan (and coupon): list price, discount, GST, total, and when the first payment is taken. Creates nothing. */
+  @Post('checkout/quote')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(StaffRole.SUPER_OWNER)
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
+  @HttpCode(200)
+  async checkoutQuote(@Req() req: any, @Body() dto: QuoteDto) {
+    return withMessage(await this.checkout.quote(req.user.organizationId, dto.planCode, dto.couponCode), 'Price calculated');
+  }
+
+  @Post('checkout')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(StaffRole.SUPER_OWNER)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @HttpCode(200)
+  async createCheckout(@Req() req: any, @Body() dto: QuoteDto) {
+    return withMessage(await this.checkout.createCheckout(req.user.organizationId, dto, req.user), 'Checkout ready');
+  }
+
+  /** The browser reports a finished payment (Razorpay's three values). Checked, never trusted on its own. */
+  @Post('checkout/verify')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(StaffRole.SUPER_OWNER)
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @HttpCode(200)
+  async verifyCheckout(@Req() req: any, @Body() dto: VerifyCheckoutDto) {
+    return withMessage(await this.checkout.verify(req.user.organizationId, dto), 'Payment received');
+  }
+
+  /** Poll while the owner waits for the confirmation to arrive. */
+  @Get('checkout/:id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(StaffRole.SUPER_OWNER)
+  @Throttle({ default: { limit: 60, ttl: 60_000 } })
+  async checkoutStatus(@Req() req: any, @Param('id') id: string) {
+    return withMessage(await this.checkout.statusOf(req.user.organizationId, id, true), 'Checkout status');
   }
 
   // ── Billing profile: the recipient of Pangat's tax invoices and the place of supply ───────────
@@ -183,6 +236,39 @@ export class SubscriptionsController {
       summary: `Granted plan ${dto.planCode || dto.planId} for ${dto.months} month(s) (manual grant, no payment recorded)`, reason: dto.note ?? null,
     });
     return withMessage(sub, 'Plan assigned successfully');
+  }
+
+  // ── Coupons and discounts (data, not code: create as many as you like, no deploy) ────────────
+  @Get('admin/coupons')
+  @UseGuards(JwtAuthGuard, PlatformAdminGuard)
+  @RequirePermission('subscriptions.view')
+  async listCoupons() {
+    return withMessage(await this.coupons.list(), 'Coupons retrieved');
+  }
+
+  @Post('admin/coupons')
+  @UseGuards(JwtAuthGuard, PlatformAdminGuard)
+  @RequirePermission('plans.manage')
+  async createCoupon(@Body() dto: CreateCouponDto, @Req() req: any) {
+    const c = await this.coupons.create(dto, req.user?.email || 'platform-admin');
+    await this.platformAudit.record(actorOf(req), {
+      action: 'COUPON_CREATED', category: 'PLAN', entityType: 'coupon', entityId: c.id, entityLabel: c.code,
+      summary: `Created coupon ${c.code}: ${c.discountType === 'PERCENT' ? `${c.discountValue}%` : `₹${c.discountValue}`} off, ${c.duration === 'FOREVER' ? 'for ever' : c.duration === 'REPEATING' ? `for ${c.durationCycles} payments` : 'on the first payment'}`,
+      changes: dto,
+    });
+    return withMessage(c, `Coupon ${c.code} created`);
+  }
+
+  @Patch('admin/coupons/:id')
+  @UseGuards(JwtAuthGuard, PlatformAdminGuard)
+  @RequirePermission('plans.manage')
+  async updateCoupon(@Param('id') id: string, @Body() dto: UpdateCouponDto, @Req() req: any) {
+    const { coupon, changes } = await this.coupons.update(id, dto);
+    await this.platformAudit.record(actorOf(req), {
+      action: dto.isActive === false ? 'COUPON_DISABLED' : 'COUPON_UPDATED', category: 'PLAN', entityType: 'coupon', entityId: coupon.id, entityLabel: coupon.code,
+      summary: `Updated coupon ${coupon.code}: ${Object.keys(changes).join(', ') || 'no field changes'}`, changes,
+    });
+    return withMessage(coupon, `Coupon ${coupon.code} updated`);
   }
 
   @Get('admin/plans')

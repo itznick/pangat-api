@@ -35,6 +35,7 @@ import { DEFAULT_PLANS, TRIAL_PLAN_CODE } from './default-plans.js';
 import { fiscalYearOf } from '../billing/document-numbers.js';
 import { getSetting } from '../platform/settings.service.js';
 import { PlatformEventsService } from '../platform/events.service.js';
+import type { CheckoutHooks } from './checkout.service.js';
 
 @Injectable()
 export class SubscriptionsService implements OnModuleInit {
@@ -55,6 +56,12 @@ export class SubscriptionsService implements OnModuleInit {
     private readonly dataSource: DataSource,
     @Optional() private readonly platformEvents?: PlatformEventsService,
   ) {}
+
+  /** Set by CheckoutService on start-up. Absent in unit tests and when Razorpay checkout is not wired in: every call below is optional. */
+  private checkoutHooks?: CheckoutHooks;
+  setCheckoutHooks(hooks: CheckoutHooks) {
+    this.checkoutHooks = hooks;
+  }
 
   /** Make sure the plan catalogue exists on every boot, however the schema was created. */
   async onModuleInit() {
@@ -317,10 +324,13 @@ export class SubscriptionsService implements OnModuleInit {
       take: 10,
     });
 
-    const base = Number(sub.plan.basePrice);
+    // What the next payment actually is: the plan's price, or the discounted price while a coupon is in force
+    const listPrice = Number(sub.plan.basePrice);
+    const base = sub.effectiveBasePaise != null ? Number(sub.effectiveBasePaise) / 100 : listPrice;
     const taxRate = Number(sub.plan.taxPercentage || 18.00);
     const taxAmount = Math.round(base * (taxRate / 100) * 100) / 100;
     const totalPayable = Math.round((base + taxAmount) * 100) / 100;
+    const pendingCheckout = (await this.checkoutHooks?.describePending(organizationId).catch(() => null)) ?? null;
 
     const entitlements = await getEntitlements(this.dataSource, organizationId);
 
@@ -337,8 +347,14 @@ export class SubscriptionsService implements OnModuleInit {
           taxAmount,
           totalPayable,
           currency: sub.plan.currency,
+          ...(sub.effectiveBasePaise != null ? { listPrice } : {}),
         },
       },
+      discount: sub.couponCode && sub.effectiveBasePaise != null
+        ? { couponCode: sub.couponCode, listPrice, discountedPrice: base, paymentsRemaining: sub.couponCyclesRemaining ?? null }
+        : null,
+      /** A plan the owner has already paid for that starts later (end of trial or of the current period). */
+      pendingCheckout,
       invoices,
     };
   }
@@ -434,6 +450,23 @@ export class SubscriptionsService implements OnModuleInit {
     }
   }
 
+  /**
+   * An event that did NOT arrive by webhook but was fetched from Razorpay by our own server with our own keys (the owner's browser
+   * said it paid, and we asked Razorpay to confirm). It goes through exactly the same processing as a signed webhook.
+   */
+  async processTrustedGatewayEvent(payload: any) {
+    const started = Date.now();
+    try {
+      const result: any = await this.processVerifiedWebhook(payload);
+      const st = String(result?.status || '');
+      await this.recordWebhook(payload, st.startsWith('duplicate') ? 'DUPLICATE' : st === 'processed' ? 'PROCESSED' : 'IGNORED', { signatureValid: null, http: 200, ms: Date.now() - started, organizationId: result?.organizationId, note: `synced: ${st}` });
+      return result;
+    } catch (err) {
+      await this.recordWebhook(payload, 'FAILED', { error: (err as Error).message, signatureValid: null, http: 500, ms: Date.now() - started });
+      throw err;
+    }
+  }
+
   /** Ledger row for every webhook delivery (never stores the raw body, only identifiers). */
   private async recordWebhook(
     payload: any,
@@ -484,6 +517,12 @@ export class SubscriptionsService implements OnModuleInit {
 
     const refundEntity = contains?.refund?.entity;
     const rzpSubId = subEntity?.id || invoiceEntity?.subscription_id || paymentEntity?.subscription_id;
+
+    // A pending Razorpay checkout (a plan the owner is paying for) is moved forward BEFORE we look the subscription up: on the
+    // first captured payment this is what puts the organisation on the plan it paid for.
+    if (rzpSubId && this.checkoutHooks) {
+      await this.checkoutHooks.onGatewayEvent(event, rzpSubId, { subEntity, paymentEntity, eventId });
+    }
 
     if (!rzpSubId && !paymentEntity && !refundEntity) {
       return { status: 'ignored_unrelated_event', event };
@@ -624,8 +663,11 @@ export class SubscriptionsService implements OnModuleInit {
         sub.currentPeriodEnd = periodEnd;
         await this.subRepo.save(sub);
 
-        // Generate verified Invoice with integer paise precision and place-of-supply breakdown
-        const basePaise = Number(sub.plan.basePricePaise) || Math.round(Number(sub.plan.basePrice) * 100);
+        // Generate verified Invoice with integer paise precision and place-of-supply breakdown.
+        // While a coupon is in force the taxable value is the DISCOUNTED price; the list price and the discount are recorded beside it.
+        const listPaise = Number(sub.plan.basePricePaise) || Math.round(Number(sub.plan.basePrice) * 100);
+        const basePaise = sub.effectiveBasePaise != null ? Number(sub.effectiveBasePaise) : listPaise;
+        const discountPaise = Math.max(0, listPaise - basePaise);
         const taxRate = Number(sub.plan.taxPercentage || 18.00);
         // The customer's own billing profile decides the place of supply; gateway notes are only a fallback for customers without one
         const org = await this.orgRepo.findOne({ where: { id: organizationId } });
@@ -655,6 +697,8 @@ export class SubscriptionsService implements OnModuleInit {
           igstAmountPaise: taxes.igstPaise,
           stateCode: buyerState,
           buyerGstin,
+          discountAmountPaise: discountPaise,
+          couponCode: discountPaise > 0 ? sub.couponCode ?? null : null,
           status: SubscriptionInvoiceStatus.PAID,
           razorpayPaymentId: paymentId,
           razorpayInvoiceId: invoiceEntity?.id || null,
@@ -676,9 +720,13 @@ export class SubscriptionsService implements OnModuleInit {
             invoiceNumber,
             totalAmount: taxes.totalRupees,
             totalAmountPaise: taxes.totalPaise,
+            gatewayAmountPaise: paymentEntity?.amount ?? null,
+            discountPaise,
             paymentId,
           },
         );
+        // count down a limited-time coupon and, when it is used up, move the customer to the full price
+        if (this.checkoutHooks) await this.checkoutHooks.afterCharge(sub as any);
         break;
       }
 
@@ -702,6 +750,11 @@ export class SubscriptionsService implements OnModuleInit {
       }
 
       case 'subscription.cancelled': {
+        // The old subscription ending because the owner moved to another plan that is already paid for and waiting is not a cancellation
+        if (await this.checkoutHooks?.hasPendingReplacement(organizationId)) {
+          await this.recordAudit(organizationId, 'SUBSCRIPTION_REPLACED', 'RAZORPAY_WEBHOOK', 'Previous Razorpay subscription ended; its replacement is waiting to start', eventId, { rzpSubId });
+          break;
+        }
         sub.status = SubscriptionStatus.CANCELLED;
         sub.cancelledAt = new Date();
         await this.subRepo.save(sub);
@@ -809,6 +862,7 @@ export class SubscriptionsService implements OnModuleInit {
 
     const now = new Date();
     let sub = await this.subRepo.findOne({ where: { organizationId }, order: { createdAt: 'DESC' } });
+    await this.detachGateway(sub);
     // extend from the current end when the org is still paid-up, else from now
     const startFrom = sub && sub.status === SubscriptionStatus.ACTIVE && new Date(sub.currentPeriodEnd) > now && sub.planId === plan.id
       ? new Date(sub.currentPeriodEnd)
@@ -842,6 +896,22 @@ export class SubscriptionsService implements OnModuleInit {
     return { ...saved, plan };
   }
 
+  /**
+   * A manual grant replaces whatever Razorpay was charging: end that gateway subscription now (or refuse if it cannot be ended),
+   * so a restaurant is never granted time by hand AND charged by the card on file.
+   */
+  async detachGateway(sub: OrganizationSubscription | null, atCycleEnd = false) {
+    if (!sub?.razorpaySubscriptionId || sub.source !== 'GATEWAY' || !this.checkoutHooks?.gatewayReady()) return;
+    await this.checkoutHooks.cancelAtGateway(sub.razorpaySubscriptionId, atCycleEnd);
+    if (!atCycleEnd) {
+      sub.razorpaySubscriptionId = null;
+      sub.effectiveBasePaise = null;
+      sub.couponId = null;
+      sub.couponCode = null;
+      sub.couponCyclesRemaining = null;
+    }
+  }
+
   /** Owner: stop renewal at the end of the paid period (access continues until then). */
   async setCancelAtPeriodEnd(organizationId: string, cancel: boolean, actor: { email?: string }) {
     await this.getOrganizationSubscription(organizationId); // makes sure a (trial) subscription exists
@@ -852,6 +922,14 @@ export class SubscriptionsService implements OnModuleInit {
     }
     if (sub.status === SubscriptionStatus.TRIAL && cancel) {
       throw new BadRequestException('A free trial just ends on its own date; there is nothing to cancel.');
+    }
+    const gatewayBacked = Boolean(sub.razorpaySubscriptionId && sub.source === 'GATEWAY' && this.checkoutHooks?.gatewayReady());
+    if (gatewayBacked && cancel) {
+      // Turning renewal off must stop Razorpay charging the card, not just set a flag here. If Razorpay refuses, nothing changes.
+      await this.checkoutHooks!.cancelAtGateway(sub.razorpaySubscriptionId!, true);
+    } else if (gatewayBacked && !cancel && sub.cancelAtPeriodEnd) {
+      // Razorpay cannot un-cancel: a fresh checkout for the same plan starts when the paid period ends, so nobody is charged early.
+      throw new BadRequestException({ message: 'To keep your plan, choose it again on the Plans tab. You will not be charged until your current period ends.', code: 'RESUBSCRIBE_REQUIRED' });
     }
     sub.cancelAtPeriodEnd = cancel;
     const saved = await this.subRepo.save(sub);

@@ -265,6 +265,47 @@ CREATE TABLE public.audit_logs (
 
 
 --
+-- Name: coupon_redemptions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.coupon_redemptions (
+    id uuid DEFAULT public.uuid_generate_v4() NOT NULL,
+    coupon_id uuid NOT NULL,
+    organization_id uuid NOT NULL,
+    checkout_id uuid NOT NULL,
+    discount_paise bigint DEFAULT '0'::bigint NOT NULL,
+    created_at timestamp without time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: coupons; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.coupons (
+    id uuid DEFAULT public.uuid_generate_v4() NOT NULL,
+    code character varying(40) NOT NULL,
+    description text,
+    discount_type character varying(10) NOT NULL,
+    discount_value numeric(12,2) NOT NULL,
+    duration character varying(10) DEFAULT 'ONCE'::character varying NOT NULL,
+    duration_cycles integer,
+    valid_from timestamp with time zone,
+    valid_until timestamp with time zone,
+    max_redemptions integer,
+    per_org_limit integer DEFAULT 1 NOT NULL,
+    applicable_plan_codes text DEFAULT ''::text NOT NULL,
+    applicable_intervals text DEFAULT ''::text NOT NULL,
+    organization_id uuid,
+    redemption_count integer DEFAULT 0 NOT NULL,
+    is_active boolean DEFAULT true NOT NULL,
+    created_by character varying(120),
+    created_at timestamp without time zone DEFAULT now() NOT NULL,
+    updated_at timestamp without time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: data_exports; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -660,6 +701,10 @@ CREATE TABLE public.organization_subscriptions (
     cancel_at_period_end boolean DEFAULT false NOT NULL,
     source character varying(20) DEFAULT 'GATEWAY'::character varying NOT NULL,
     assigned_by character varying(120),
+    effective_base_paise bigint,
+    coupon_id uuid,
+    coupon_code character varying(40),
+    coupon_cycles_remaining integer,
     cancelled_at timestamp with time zone,
     cancel_reason text,
     created_at timestamp without time zone DEFAULT now() NOT NULL,
@@ -861,6 +906,21 @@ CREATE TABLE public.privacy_requests (
 
 
 --
+-- Name: razorpay_plan_variants; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.razorpay_plan_variants (
+    id uuid DEFAULT public.uuid_generate_v4() NOT NULL,
+    plan_id uuid NOT NULL,
+    amount_paise bigint NOT NULL,
+    period character varying(10) NOT NULL,
+    razorpay_plan_id character varying(100) NOT NULL,
+    mode character varying(10) DEFAULT 'test'::character varying NOT NULL,
+    created_at timestamp without time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: recipe_ingredients; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1006,6 +1066,37 @@ CREATE TABLE public.subscription_audit_logs (
 
 
 --
+-- Name: subscription_checkouts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.subscription_checkouts (
+    id uuid DEFAULT public.uuid_generate_v4() NOT NULL,
+    organization_id uuid NOT NULL,
+    plan_id uuid NOT NULL,
+    coupon_id uuid,
+    coupon_code character varying(40),
+    status character varying(20) DEFAULT 'CREATED'::character varying NOT NULL,
+    razorpay_plan_id character varying(100),
+    razorpay_subscription_id character varying(100),
+    razorpay_payment_id character varying(100),
+    replaces_razorpay_subscription_id character varying(100),
+    list_base_paise bigint NOT NULL,
+    discount_paise bigint DEFAULT '0'::bigint NOT NULL,
+    base_paise bigint NOT NULL,
+    tax_percentage numeric(5,2) DEFAULT '18'::numeric NOT NULL,
+    total_paise bigint NOT NULL,
+    coupon_cycles integer,
+    start_at timestamp with time zone,
+    short_url text,
+    failure_reason text,
+    created_by character varying(120),
+    activated_at timestamp with time zone,
+    created_at timestamp without time zone DEFAULT now() NOT NULL,
+    updated_at timestamp without time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: subscription_invoice_sequences; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1036,6 +1127,8 @@ CREATE TABLE public.subscription_invoices (
     cgst_amount_paise bigint DEFAULT '0'::bigint NOT NULL,
     sgst_amount_paise bigint DEFAULT '0'::bigint NOT NULL,
     igst_amount_paise bigint DEFAULT '0'::bigint NOT NULL,
+    discount_amount_paise bigint DEFAULT '0'::bigint NOT NULL,
+    coupon_code character varying(40),
     state_code character varying(10),
     buyer_gstin character varying(20),
     status public.subscription_invoices_status_enum DEFAULT 'DRAFT'::public.subscription_invoices_status_enum NOT NULL,
@@ -1225,6 +1318,22 @@ ALTER TABLE ONLY public.audit_logs
 
 
 --
+-- Name: subscription_checkouts PK_1e22ade8dedf9188252296c4ebd; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.subscription_checkouts
+    ADD CONSTRAINT "PK_1e22ade8dedf9188252296c4ebd" PRIMARY KEY (id);
+
+
+--
+-- Name: coupon_redemptions PK_5086813ea980d21dbeb190ed0a7; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.coupon_redemptions
+    ADD CONSTRAINT "PK_5086813ea980d21dbeb190ed0a7" PRIMARY KEY (id);
+
+
+--
 -- Name: stock_movements PK_57a26b190618550d8e65fb860e7; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1238,6 +1347,14 @@ ALTER TABLE ONLY public.stock_movements
 
 ALTER TABLE ONLY public.menu_items
     ADD CONSTRAINT "PK_57e6188f929e5dc6919168620c8" PRIMARY KEY (id);
+
+
+--
+-- Name: razorpay_plan_variants PK_5b1035170b5dde3f71d2cb30702; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.razorpay_plan_variants
+    ADD CONSTRAINT "PK_5b1035170b5dde3f71d2cb30702" PRIMARY KEY (id);
 
 
 --
@@ -1326,6 +1443,14 @@ ALTER TABLE ONLY public.subscription_audit_logs
 
 ALTER TABLE ONLY public.leads
     ADD CONSTRAINT "PK_cd102ed7a9a4ca7d4d8bfeba406" PRIMARY KEY (id);
+
+
+--
+-- Name: coupons PK_d7ea8864a0150183770f3e9a8cb; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.coupons
+    ADD CONSTRAINT "PK_d7ea8864a0150183770f3e9a8cb" PRIMARY KEY (id);
 
 
 --
@@ -1764,6 +1889,20 @@ CREATE INDEX "IDX_4970bf46b047d598a0d4163cd8" ON public.ingredients USING btree 
 
 
 --
+-- Name: IDX_4a844e67cf6b24af40f9dc35ae; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX "IDX_4a844e67cf6b24af40f9dc35ae" ON public.coupon_redemptions USING btree (checkout_id);
+
+
+--
+-- Name: IDX_501086df763db99e9a249acf8f; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX "IDX_501086df763db99e9a249acf8f" ON public.razorpay_plan_variants USING btree (plan_id, amount_paise, mode);
+
+
+--
 -- Name: IDX_565dfe26ce6c52d53934552de5; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1785,6 +1924,13 @@ CREATE INDEX "IDX_58c55a4a6fe5dd565f688849d7" ON public.subscription_audit_logs 
 
 
 --
+-- Name: IDX_66881be8176462989d71a81b2d; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX "IDX_66881be8176462989d71a81b2d" ON public.subscription_checkouts USING btree (organization_id, created_at);
+
+
+--
 -- Name: IDX_6c62b1deceda54a99b61dec885; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1796,6 +1942,13 @@ CREATE UNIQUE INDEX "IDX_6c62b1deceda54a99b61dec885" ON public.subscription_invo
 --
 
 CREATE INDEX "IDX_7a64fd3b3232dd98852ae48adf" ON public.subscription_audit_logs USING btree (idempotency_key);
+
+
+--
+-- Name: IDX_9b35d5675a9b32568c94f7525d; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX "IDX_9b35d5675a9b32568c94f7525d" ON public.razorpay_plan_variants USING btree (razorpay_plan_id);
 
 
 --
@@ -1813,10 +1966,31 @@ CREATE INDEX "IDX_a120d7fbf1ce4ea46c684325f4" ON public.stock_movements USING bt
 
 
 --
+-- Name: IDX_ab1ea2d08675ad01f1cd9855ec; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX "IDX_ab1ea2d08675ad01f1cd9855ec" ON public.coupon_redemptions USING btree (coupon_id, organization_id);
+
+
+--
+-- Name: IDX_b8fd50d3ca9372e2dc73cf64f5; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX "IDX_b8fd50d3ca9372e2dc73cf64f5" ON public.subscription_checkouts USING btree (razorpay_subscription_id) WHERE (razorpay_subscription_id IS NOT NULL);
+
+
+--
 -- Name: IDX_bc630c669b331a56884fa16e0f; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX "IDX_bc630c669b331a56884fa16e0f" ON public.subscription_invoices USING btree (organization_id, created_at);
+
+
+--
+-- Name: IDX_e025109230e82925843f2a14c4; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX "IDX_e025109230e82925843f2a14c4" ON public.coupons USING btree (code);
 
 
 --
@@ -1866,6 +2040,20 @@ CREATE INDEX idx_audit_logs_restaurant_entity ON public.audit_logs USING btree (
 --
 
 CREATE INDEX idx_audit_logs_staff_created ON public.audit_logs USING btree (staff_id, created_at DESC);
+
+
+--
+-- Name: idx_checkout_org; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_checkout_org ON public.subscription_checkouts USING btree (organization_id, created_at DESC);
+
+
+--
+-- Name: idx_coupon_redemptions_org; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_coupon_redemptions_org ON public.coupon_redemptions USING btree (coupon_id, organization_id);
 
 
 --
@@ -2167,6 +2355,20 @@ CREATE INDEX idx_webhook_events_received ON public.webhook_events USING btree (r
 --
 
 CREATE INDEX idx_webhook_events_status ON public.webhook_events USING btree (status, received_at DESC);
+
+
+--
+-- Name: uq_checkout_rzp_subscription; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_checkout_rzp_subscription ON public.subscription_checkouts USING btree (razorpay_subscription_id) WHERE (razorpay_subscription_id IS NOT NULL);
+
+
+--
+-- Name: uq_coupons_code; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_coupons_code ON public.coupons USING btree (upper((code)::text));
 
 
 --

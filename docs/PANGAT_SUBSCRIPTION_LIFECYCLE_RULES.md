@@ -27,7 +27,7 @@ Operator note: provisioning a restaurant onto the trial plan applies the trial's
 |---|---|
 | Founder grants a plan for N months (pilot, offline) | Works, audited, **creates no invoice and is never counted as revenue** |
 | Owner "Request this plan" | Records a request only; changes nothing; nobody is charged |
-| Self-serve checkout / Razorpay subscription for Pangat's own account | **Not implemented and deliberately disabled.** Verified by test: no checkout endpoint exists, a plan request never changes the plan, no invoice is created |
+| Self-serve checkout / Razorpay subscription for Pangat's own account | **Built (migration 022) but OFF until Razorpay keys are configured** (`docs/RAZORPAY_SUBSCRIPTIONS_SETUP.md`). Without keys `POST /subscriptions/checkout` answers 503, a plan request never changes the plan and no invoice is created (tested). With keys, a plan is applied only after the gateway confirms a captured payment |
 | Webhook receiver for Pangat's own Razorpay account | Exists (signed, idempotent, ledgered) and now numbers invoices correctly; never exercised against Razorpay |
 Restaurant food-order payments (the restaurant's own Razorpay account via OAuth) are a **separate integration** with separate credentials, webhooks and ledgers, and are not part of this work.
 

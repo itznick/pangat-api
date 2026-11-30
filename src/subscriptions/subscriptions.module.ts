@@ -12,6 +12,13 @@ import { Organization } from '../organizations/entities/organization.entity.js';
 import { SubscriptionsService } from './subscriptions.service.js';
 import { EntitlementService } from './entitlement.service.js';
 import { SubscriptionsController } from './subscriptions.controller.js';
+import { SubscriptionCheckout } from './entities/subscription-checkout.entity.js';
+import { RazorpayPlanVariant } from './entities/razorpay-plan-variant.entity.js';
+import { Coupon } from './entities/coupon.entity.js';
+import { CouponRedemption } from './entities/coupon-redemption.entity.js';
+import { RazorpayClient } from './razorpay.client.js';
+import { CouponsService } from './coupons.service.js';
+import { CheckoutService } from './checkout.service.js';
 
 @Module({
   imports: [
@@ -21,10 +28,14 @@ import { SubscriptionsController } from './subscriptions.controller.js';
       SubscriptionInvoice,
       SubscriptionAuditLog,
       Organization,
+      SubscriptionCheckout,
+      RazorpayPlanVariant,
+      Coupon,
+      CouponRedemption,
     ]),
   ],
   controllers: [SubscriptionsController],
-  providers: [SubscriptionsService, EntitlementService],
-  exports: [SubscriptionsService, EntitlementService],
+  providers: [SubscriptionsService, EntitlementService, RazorpayClient, CouponsService, CheckoutService],
+  exports: [SubscriptionsService, EntitlementService, CheckoutService],
 })
 export class SubscriptionsModule {}

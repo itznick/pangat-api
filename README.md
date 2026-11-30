@@ -30,6 +30,10 @@ npm run test:platform      # platform admin roles, settings, audit, support
 npm run test:compliance    # bills, credit notes, append-only tables, consent, redaction, privacy requests, two-factor
 ```
 
+## Razorpay (subscriptions and coupons)
+
+Owners pay for plans through Razorpay Subscriptions; coupons and plans are data created in Super Admin. Setup, flow and the checks to do in test mode: `docs/RAZORPAY_SUBSCRIPTIONS_SETUP.md`. `npm run test:razorpay` runs the live suite against a built-in fake Razorpay.
+
 ## Email & OTP
 
 * Mail goes out over **SMTP** (any mailbox: Brevo, Gmail app password, Zoho...) or an HTTPS API: **Brevo** (free 300/day), **Resend** (free 100/day) or SendGrid. See `.env.example`.

@@ -534,11 +534,19 @@ describe('Billing profile, place of supply and consecutive invoice numbers', () 
     assert.equal((await db.query('SELECT last_value FROM subscription_invoice_sequences ORDER BY fiscal_year DESC LIMIT 1')).rows[0].last_value, seq);
   });
 
-  it('paid subscription collection is NOT live: no endpoint creates a checkout, and a plan request activates nothing', async () => {
+  it('paid collection is OFF until Razorpay keys exist: checkout refuses with 503, nothing is charged, and a plan request activates nothing', async () => {
     const o = await onboard('nolive');
-    for (const p of ['/subscriptions/checkout', '/subscriptions/subscribe', '/subscriptions/razorpay/create']) {
+    for (const p of ['/subscriptions/subscribe', '/subscriptions/razorpay/create']) {
       const r = await call('POST', p, { token: o.token, body: { planCode: 'PANGAT_MINI_M' } });
       assert.equal(r.status, 404, `${p} must not exist`);
+    }
+    // This suite runs the API WITHOUT Razorpay keys (test/razorpay-checkout.e2e.test.mjs covers the configured case).
+    const cfg = await call('GET', '/subscriptions/checkout/config', { token: o.token });
+    assert.equal(cfg.status, 200);
+    if (cfg.data.enabled === false) {
+      const r = await call('POST', '/subscriptions/checkout', { token: o.token, body: { planCode: 'PANGAT_MINI_M' } });
+      assert.equal(r.status, 503, 'no keys: no checkout');
+      assert.equal(cfg.data.keyId, null);
     }
     const rq = await call('POST', '/subscriptions/request-change', { token: o.token, body: { planCode: 'PANGAT_GROWTH_M' } });
     assert.equal(rq.status, 200);

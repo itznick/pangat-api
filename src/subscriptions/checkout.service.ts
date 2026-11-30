@@ -421,6 +421,19 @@ export class CheckoutService implements OnModuleInit, CheckoutHooks {
 
   /** The first payment for this checkout was captured: put the organisation on the plan. Exactly one caller wins. */
   private async activate(c: SubscriptionCheckout, ctx: { subEntity?: any; paymentEntity?: any; eventId: string }) {
+    // Money arrived for an attempt that was abandoned or replaced: never guess. A person must refund it or apply it.
+    if (c.status === 'SUPERSEDED' || c.status === 'FAILED') {
+      await this.audit(c.organizationId, 'CHECKOUT_PAYMENT_UNMATCHED', 'RAZORPAY', `A payment arrived for a ${c.status.toLowerCase()} checkout; nothing was applied`, undefined, { checkoutId: c.id, paymentId: ctx.paymentEntity?.id ?? null });
+      await this.platformEvents?.emit('PAYMENT_FAILED', 'CRITICAL', 'A subscription payment arrived for an abandoned checkout', `Organisation ${c.organizationId}, payment ${ctx.paymentEntity?.id ?? 'unknown'}, subscription ${c.razorpaySubscriptionId}. Nothing was applied: refund it in Razorpay or grant the plan by hand.`, { organizationId: c.organizationId }).catch(() => undefined);
+      return;
+    }
+    // The gateway must have charged exactly what this checkout promised (same rule the browser path applies)
+    const charged = Number(ctx.paymentEntity?.amount);
+    if (Number.isFinite(charged) && charged > 0 && charged !== Number(c.totalPaise)) {
+      await this.audit(c.organizationId, 'CHECKOUT_AMOUNT_MISMATCH', 'RAZORPAY', `Gateway charged ${charged} paise but the checkout expected ${c.totalPaise}; nothing was applied`, undefined, { checkoutId: c.id, paymentId: ctx.paymentEntity?.id ?? null });
+      await this.platformEvents?.emit('PAYMENT_FAILED', 'CRITICAL', 'Subscription payment amount differs from the checkout', `Checkout ${c.id}: expected ${c.totalPaise} paise, Razorpay charged ${charged}. Nothing was applied.`, { organizationId: c.organizationId }).catch(() => undefined);
+      return;
+    }
     const claimed = await this.dataSource.query(
       `UPDATE subscription_checkouts SET status = 'ACTIVATED', activated_at = now(), razorpay_payment_id = COALESCE($2, razorpay_payment_id), updated_at = now()
         WHERE id = $1 AND status IN ('CREATED','AUTHENTICATED','CANCELLED') RETURNING id`,

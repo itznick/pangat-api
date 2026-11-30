@@ -59,14 +59,14 @@ const fakeServer = http.createServer((req, res) => {
     if (fake.failNext) { const f = fake.failNext; fake.failNext = null; return send(f, { error: { description: 'Injected failure' } }); }
     let m;
     if (req.method === 'POST' && p === '/plans') {
-      const id = `plan_fake${++fake.n}`;
+      const id = `plan_f${run}_${++fake.n}`;
       fake.plans.set(id, { id, period: json.period, interval: json.interval, item: json.item, notes: json.notes });
       return send(200, fake.plans.get(id));
     }
     if (req.method === 'GET' && (m = p.match(/^\/plans\/(.+)$/))) return fake.plans.has(m[1]) ? send(200, fake.plans.get(m[1])) : send(400, { error: { description: 'The id provided does not exist' } });
     if (req.method === 'POST' && p === '/subscriptions') {
       if (!fake.plans.has(json.plan_id)) return send(400, { error: { description: 'The requested URL was not found on the server' } });
-      const id = `sub_fake${++fake.n}`;
+      const id = `sub_f${run}_${++fake.n}`;
       fake.subs.set(id, { id, plan_id: json.plan_id, status: 'created', notes: json.notes, start_at: json.start_at ?? null, total_count: json.total_count });
       return send(200, { id, status: 'created', short_url: `https://rzp.io/i/${id}` });
     }
@@ -136,7 +136,7 @@ const makeCoupon = async (code, extra = {}) => {
 const startCheckout = (o, planCode, couponCode) => call('POST', '/subscriptions/checkout', { token: o.token, body: { planCode, ...(couponCode ? { couponCode } : {}) } });
 /** What the Razorpay window does after a successful payment: a payment id exists for the subscription and the browser gets a signature. */
 const pay = (co, { amount, status } = {}) => {
-  const payId = `pay_fake${++fake.n}`;
+  const payId = `pay_f${run}_${++fake.n}`;
   fake.payments.set(payId, { sub: co.razorpaySubscriptionId, amount, status });
   return { razorpay_payment_id: payId, razorpay_subscription_id: co.razorpaySubscriptionId, razorpay_signature: checkoutSig(payId, co.razorpaySubscriptionId) };
 };
@@ -159,6 +159,9 @@ before(async () => {
   let up = false;
   for (let i = 0; i < 90 && !up; i++) { up = await fetch(`http://localhost:${API_PORT}/health`).then((r) => r.ok).catch(() => false); if (!up) await new Promise((r) => setTimeout(r, 1000)); }
   assert.ok(up, `API did not boot:\n${apiLog.slice(-3000)}`);
+  // A re-run on the same throwaway database: Razorpay plans made by an earlier run only exist in THAT run's fake Razorpay
+  await db.query('DELETE FROM razorpay_plan_variants');
+  await db.query("UPDATE subscription_plans SET razorpay_plan_id = NULL WHERE razorpay_plan_id LIKE 'plan_f%'");
   await db.query(`INSERT INTO platform_settings (key, value, is_secret, updated_by, updated_at) VALUES ('general.selfSignupEnabled', 'true'::jsonb, false, 'test-harness', now()) ON CONFLICT (key) DO UPDATE SET value = 'true'::jsonb`);
   for (let i = 0; i < 40; i++) { const r = await fetch(`${API}/platform/config`).then((x) => x.json()).catch(() => null); if (r?.data?.selfSignupEnabled === true) break; await new Promise((r2) => setTimeout(r2, 1000)); }
   const email = `root-rz-${run}@pangat.test`;
@@ -310,6 +313,28 @@ describe('Nothing changes until money is confirmed', () => {
     assert.equal((await subRow(o.orgId)).plan_code, 'PANGAT_MINI_M');
     const st = await call('GET', `/subscriptions/checkout/${co.checkoutId}`, { token: o.token });
     assert.equal(st.data.activated, true);
+    assert.equal((await invoices(o.orgId)).length, 1);
+  });
+  it('a payment that arrives for an abandoned checkout, or with the wrong amount, applies nothing and raises an alert', async () => {
+    const o = await onboard('orphan');
+    await setSub(o.orgId, 'PANGAT_TRIAL', { status: 'EXPIRED', days: -30 });
+    const first = (await startCheckout(o, 'PANGAT_MINI_M')).data;
+    const second = (await startCheckout(o, 'PANGAT_STARTER_M')).data; // the first attempt is now superseded
+    assert.equal((await db.query('SELECT status FROM subscription_checkouts WHERE id = $1', [first.checkoutId])).rows[0].status, 'SUPERSEDED');
+    await webhook(chargedEvent(first, `pay_orphan_${run}`));
+    assert.equal((await subRow(o.orgId)).plan_code, 'PANGAT_TRIAL', 'nothing applied for the abandoned attempt');
+    assert.equal((await invoices(o.orgId)).length, 0);
+    const alerts = (await db.query(`SELECT 1 FROM platform_events WHERE organization_id = $1 AND severity = 'CRITICAL'`, [o.orgId])).rows;
+    assert.ok(alerts.length >= 1, 'an operator is told');
+    // the live attempt, charged a different amount than promised by a webhook, is not applied either
+    const bad = chargedEvent(second, `pay_wrongamt_${run}`);
+    bad.payload.payment.entity.amount = 100;
+    await webhook(bad);
+    assert.equal((await subRow(o.orgId)).plan_code, 'PANGAT_TRIAL');
+    assert.equal((await invoices(o.orgId)).length, 0);
+    // and the right amount still works afterwards
+    await webhook(chargedEvent(second, `pay_rightamt_${run}`));
+    assert.equal((await subRow(o.orgId)).plan_code, 'PANGAT_STARTER_M');
     assert.equal((await invoices(o.orgId)).length, 1);
   });
   it('a webhook with a bad signature is rejected and cannot activate a plan', async () => {

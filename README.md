@@ -34,6 +34,10 @@ npm run test:compliance    # bills, credit notes, append-only tables, consent, r
 
 Owners pay for plans through Razorpay Subscriptions; coupons and plans are data created in Super Admin. Setup, flow and the checks to do in test mode: `docs/RAZORPAY_SUBSCRIPTIONS_SETUP.md`. `npm run test:razorpay` runs the live suite against a built-in fake Razorpay.
 
+## Restaurants taking online payments (Razorpay Technology Partner)
+
+Each restaurant connects its own Razorpay account (OAuth, KYC on Razorpay's pages) and guests pay into it. Setup, flow and what to confirm in test mode: `docs/RAZORPAY_VENDOR_PAYMENTS_SETUP.md`. `npm run test:vendor-payments` runs the live suite against a built-in fake Razorpay.
+
 ## Email & OTP
 
 * Mail goes out over **SMTP** (any mailbox: Brevo, Gmail app password, Zoho...) or an HTTPS API: **Brevo** (free 300/day), **Resend** (free 100/day) or SendGrid. See `.env.example`.

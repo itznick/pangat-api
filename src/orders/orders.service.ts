@@ -40,11 +40,18 @@ import {
 } from '../common/enums/index.js';
 import { EventsGateway } from '../events/events.gateway.js';
 import { AuditService } from '../audit/audit.service.js';
+import { onlineOffered } from '../payments/online-offered.js';
 import { InventoryService } from '../inventory/inventory.service.js';
 
 /** Public ordering needs no sign-in, so a flood from one place must not drown an outlet's kitchen. Real service never comes near these. */
 const outletOrderLimiter = new SlidingWindowLimiter(Number(process.env.PUBLIC_ORDER_BURST_PER_OUTLET) || 60, 5 * 60_000);
 const tableOrderLimiter = new SlidingWindowLimiter(Number(process.env.PUBLIC_ORDER_BURST_PER_TABLE) || 6, 5 * 60_000);
+
+/** Set by the payments module on start-up. Orders never import payments, so there is no circular dependency. */
+export interface OnlineRefunder {
+  /** Refund `amountRupees` of the order's online payment to the customer. Idempotent per key. Returns the Razorpay refund id. */
+  refundForOrder(orderId: string, amountRupees: number, idempotencyKey: string): Promise<string>;
+}
 
 @Injectable()
 export class OrdersService {
@@ -67,6 +74,11 @@ export class OrdersService {
     @Optional()
     private readonly inventoryService?: InventoryService,
   ) {}
+
+  private onlinePayments?: OnlineRefunder;
+  setOnlinePayments(h: OnlineRefunder) {
+    this.onlinePayments = h;
+  }
 
   /**
    * What the guest asked for, reduced to what matters and hashed: the same idempotency key with the same request is a retry
@@ -163,6 +175,10 @@ export class OrdersService {
     // UPI needs the outlet's setting ON *and* an owner-confirmed UPI ID: without either, there is nowhere safe to send the guest's money
     if (dto.paymentMethod === PaymentMethod.UPI_INSTANT && !upiOffered(restaurant)) {
       throw new BadRequestException('UPI payment is not available at this outlet right now. Please choose another payment method.');
+    }
+    // Online needs the outlet's own switch, the platform's, and a connected, usable Razorpay account of the restaurant
+    if (dto.paymentMethod === PaymentMethod.ONLINE && !(await onlineOffered(this.dataSource, restaurant))) {
+      throw new BadRequestException('Online payment is not available at this outlet right now. Please choose another payment method.');
     }
     if (
       (dto.paymentMethod === PaymentMethod.UPI_INSTANT && !ops.payments.upi) ||
@@ -622,11 +638,14 @@ export class OrdersService {
     }
 
     // Restricted diner-facing projection
-    return this.getPublicTrackingProjection(order, order.restaurant);
+    const online = order.paymentStatus === PaymentStatus.PENDING && order.orderStatus !== OrderStatus.CANCELLED && order.restaurant ? await onlineOffered(this.dataSource, order.restaurant) : false;
+    return this.getPublicTrackingProjection(order, order.restaurant, online);
   }
 
-  getPublicTrackingProjection(order: Order, outlet?: Restaurant | null) {
+  getPublicTrackingProjection(order: Order, outlet?: Restaurant | null, onlineAvailable = false) {
     return {
+      /** True while the guest can still pay this order online (the outlet takes online payment and the order is unpaid and open). */
+      onlinePayment: { available: onlineAvailable },
       /**
        * Where a guest may pay by UPI: THIS outlet's own owner-confirmed ID, or null. There is no default and no fallback, so a screen
        * that gets null must show no UPI payment option at all. The guest paying does NOT make the order paid: staff confirm receipt.
@@ -1172,10 +1191,27 @@ export class OrdersService {
     if (authorizedRestaurantId && order.restaurantId !== authorizedRestaurantId) {
       throw new ForbiddenException('Access denied: Order does not belong to authorized restaurant');
     }
+    // The Razorpay refund id is the RESULT of a RAZORPAY refund, not part of the request, so it stays out of the hash (a retry must match).
     const requestHash = crypto
       .createHash('sha256')
-      .update(JSON.stringify({ m: dto.refundMethod, a: dto.amount ?? null, r: String(dto.reason || '').trim(), p: String(dto.providerReference || '').trim() }))
+      .update(JSON.stringify({ m: dto.refundMethod, a: dto.amount ?? null, r: String(dto.reason || '').trim(), p: dto.refundMethod === 'RAZORPAY' ? '' : String(dto.providerReference || '').trim() }))
       .digest('hex');
+
+    // Refund an online payment back to the customer through the restaurant's own Razorpay account. This runs BEFORE the credit note, so
+    // it is checked first; Razorpay's idempotency key makes a retried request return the same refund, so nothing is ever refunded twice.
+    if (dto.refundMethod === 'RAZORPAY') {
+      if (!this.onlinePayments) throw new BadRequestException('Refunding through Razorpay is not available.');
+      const replay = (await this.orderRepo.manager.query('SELECT 1 FROM order_refunds WHERE order_id = $1 AND idempotency_key = $2', [order.id, dto.idempotencyKey]))[0];
+      if (!replay) {
+        if (order.paymentStatus !== PaymentStatus.REFUND_PENDING && order.paymentStatus !== PaymentStatus.PARTIALLY_REFUNDED) {
+          throw new BadRequestException(`Cannot process refund for order with payment status ${order.paymentStatus}. Order must be in REFUND_PENDING or PARTIALLY_REFUNDED.`);
+        }
+        const refundable = Math.max(0, Math.round((Number(order.totalAmount) - Number(order.refundAmount || 0)) * 100) / 100);
+        const wanted = dto.amount !== undefined ? Math.round(Number(dto.amount) * 100) / 100 : refundable;
+        if (wanted <= 0 || wanted > refundable) throw new BadRequestException(`Requested refund amount ₹${wanted.toFixed(2)} exceeds maximum refundable amount of ₹${refundable.toFixed(2)}.`);
+        dto = { ...dto, amount: wanted, providerReference: await this.onlinePayments.refundForOrder(order.id, wanted, dto.idempotencyKey) };
+      }
+    }
 
     // ONE transaction: lock the order, claim the idempotency key in the database, re-check the refundable amount on the locked row,
     // issue the credit note, update the order and write the audit record. Two simultaneous requests are serialised by the lock, and the

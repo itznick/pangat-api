@@ -80,7 +80,8 @@ CREATE TYPE public.orders_order_type_enum AS ENUM (
 CREATE TYPE public.orders_payment_method_enum AS ENUM (
     'UPI_INSTANT',
     'PAY_AT_COUNTER',
-    'COD'
+    'COD',
+    'ONLINE'
 );
 
 
@@ -584,6 +585,46 @@ CREATE TABLE public.order_items (
 
 
 --
+-- Name: order_payment_refunds; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.order_payment_refunds (
+    razorpay_refund_id character varying(60) NOT NULL,
+    order_payment_id uuid NOT NULL,
+    amount_paise bigint NOT NULL,
+    source character varying(12) NOT NULL,
+    created_at timestamp without time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: order_payments; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.order_payments (
+    id uuid DEFAULT public.uuid_generate_v4() NOT NULL,
+    order_id character varying(20) NOT NULL,
+    restaurant_id uuid NOT NULL,
+    organization_id uuid NOT NULL,
+    payment_account_id uuid,
+    razorpay_account_id character varying(40) NOT NULL,
+    mode character varying(10) NOT NULL,
+    razorpay_order_id character varying(60) NOT NULL,
+    razorpay_payment_id character varying(60),
+    amount_paise bigint NOT NULL,
+    currency character varying(3) DEFAULT 'INR'::character varying NOT NULL,
+    status character varying(20) DEFAULT 'CREATED'::character varying NOT NULL,
+    method character varying(30),
+    signature_valid boolean,
+    failure_reason text,
+    refunded_paise bigint DEFAULT '0'::bigint NOT NULL,
+    verified_at timestamp with time zone,
+    created_at timestamp without time zone DEFAULT now() NOT NULL,
+    updated_at timestamp without time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: order_refunds; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -750,6 +791,22 @@ CREATE TABLE public.otp_codes (
     expires_at timestamp with time zone NOT NULL,
     consumed_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: payment_oauth_states; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.payment_oauth_states (
+    state_hash character(64) NOT NULL,
+    organization_id uuid NOT NULL,
+    staff_id uuid,
+    restaurant_id uuid,
+    mode character varying(10) NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    used_at timestamp with time zone
 );
 
 
@@ -945,6 +1002,34 @@ CREATE TABLE public.recipes (
     version integer DEFAULT 1 NOT NULL,
     is_active boolean DEFAULT true NOT NULL,
     notes text,
+    created_at timestamp without time zone DEFAULT now() NOT NULL,
+    updated_at timestamp without time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: restaurant_payment_accounts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.restaurant_payment_accounts (
+    id uuid DEFAULT public.uuid_generate_v4() NOT NULL,
+    organization_id uuid NOT NULL,
+    provider character varying(20) DEFAULT 'razorpay'::character varying NOT NULL,
+    razorpay_account_id character varying(40) NOT NULL,
+    mode character varying(10) DEFAULT 'test'::character varying NOT NULL,
+    status character varying(12) DEFAULT 'CONNECTED'::character varying NOT NULL,
+    activation_status character varying(24) DEFAULT 'unknown'::character varying NOT NULL,
+    access_token_enc text,
+    refresh_token_enc text,
+    public_token character varying(120),
+    access_expires_at timestamp with time zone,
+    refresh_expires_at timestamp with time zone,
+    scopes character varying(100),
+    connected_by character varying(120),
+    connected_at timestamp with time zone DEFAULT now() NOT NULL,
+    revoked_at timestamp with time zone,
+    last_refreshed_at timestamp with time zone,
+    last_error text,
     created_at timestamp without time zone DEFAULT now() NOT NULL,
     updated_at timestamp without time zone DEFAULT now() NOT NULL
 );
@@ -1326,6 +1411,14 @@ ALTER TABLE ONLY public.subscription_checkouts
 
 
 --
+-- Name: order_payment_refunds PK_41336774582ec74652297c10f68; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.order_payment_refunds
+    ADD CONSTRAINT "PK_41336774582ec74652297c10f68" PRIMARY KEY (razorpay_refund_id);
+
+
+--
 -- Name: coupon_redemptions PK_5086813ea980d21dbeb190ed0a7; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1438,6 +1531,14 @@ ALTER TABLE ONLY public.subscription_audit_logs
 
 
 --
+-- Name: order_payments PK_bc14b014a69d39c7bbc4a154b69; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.order_payments
+    ADD CONSTRAINT "PK_bc14b014a69d39c7bbc4a154b69" PRIMARY KEY (id);
+
+
+--
 -- Name: leads PK_cd102ed7a9a4ca7d4d8bfeba406; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1467,6 +1568,14 @@ ALTER TABLE ONLY public.restaurants
 
 ALTER TABLE ONLY public.staff
     ADD CONSTRAINT "PK_e4ee98bb552756c180aec1e854a" PRIMARY KEY (id);
+
+
+--
+-- Name: restaurant_payment_accounts PK_ebb5261654a258f86857109d5ba; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.restaurant_payment_accounts
+    ADD CONSTRAINT "PK_ebb5261654a258f86857109d5ba" PRIMARY KEY (id);
 
 
 --
@@ -1710,6 +1819,14 @@ ALTER TABLE ONLY public.otp_codes
 
 
 --
+-- Name: payment_oauth_states payment_oauth_states_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payment_oauth_states
+    ADD CONSTRAINT payment_oauth_states_pkey PRIMARY KEY (state_hash);
+
+
+--
 -- Name: plan_feature_backfills plan_feature_backfills_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1861,6 +1978,13 @@ CREATE INDEX "IDX_0594d71e3d8af2586f7094b472" ON public.recipes USING btree (res
 
 
 --
+-- Name: IDX_097b8808387d98310419ad7819; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX "IDX_097b8808387d98310419ad7819" ON public.restaurant_payment_accounts USING btree (razorpay_account_id) WHERE ((status)::text = 'CONNECTED'::text);
+
+
+--
 -- Name: IDX_133545365243061dc2c55dc137; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1872,6 +1996,13 @@ CREATE INDEX "IDX_133545365243061dc2c55dc137" ON public.recipe_ingredients USING
 --
 
 CREATE INDEX "IDX_169b974755b6a8dd1c31a41de4" ON public.recipes USING btree (restaurant_id, menu_item_id);
+
+
+--
+-- Name: IDX_1c4f03e83f0269b894688e250f; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX "IDX_1c4f03e83f0269b894688e250f" ON public.order_payment_refunds USING btree (order_payment_id);
 
 
 --
@@ -1924,6 +2055,13 @@ CREATE INDEX "IDX_58c55a4a6fe5dd565f688849d7" ON public.subscription_audit_logs 
 
 
 --
+-- Name: IDX_59ad4046345cc426f08981371f; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX "IDX_59ad4046345cc426f08981371f" ON public.order_payments USING btree (razorpay_order_id);
+
+
+--
 -- Name: IDX_66881be8176462989d71a81b2d; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1942,6 +2080,13 @@ CREATE UNIQUE INDEX "IDX_6c62b1deceda54a99b61dec885" ON public.subscription_invo
 --
 
 CREATE INDEX "IDX_7a64fd3b3232dd98852ae48adf" ON public.subscription_audit_logs USING btree (idempotency_key);
+
+
+--
+-- Name: IDX_86c9276541b10d757ef1f058b5; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX "IDX_86c9276541b10d757ef1f058b5" ON public.order_payments USING btree (order_id, created_at);
 
 
 --
@@ -1994,6 +2139,20 @@ CREATE UNIQUE INDEX "IDX_e025109230e82925843f2a14c4" ON public.coupons USING btr
 
 
 --
+-- Name: IDX_e4063ee071eea70acf99643a8e; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX "IDX_e4063ee071eea70acf99643a8e" ON public.order_payments USING btree (razorpay_payment_id);
+
+
+--
+-- Name: IDX_ed1b01916467c7e6e256fffe4b; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX "IDX_ed1b01916467c7e6e256fffe4b" ON public.restaurant_payment_accounts USING btree (organization_id);
+
+
+--
 -- Name: IDX_ee120ecc7d96135bd947a1ea7a; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -2005,6 +2164,13 @@ CREATE INDEX "IDX_ee120ecc7d96135bd947a1ea7a" ON public.organization_subscriptio
 --
 
 CREATE INDEX "IDX_f240137e0e13bed80bdf64fed5" ON public.recipe_ingredients USING btree (recipe_id);
+
+
+--
+-- Name: IDX_f4d98041233deed92631e4b974; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX "IDX_f4d98041233deed92631e4b974" ON public.order_payments USING btree (organization_id, created_at);
 
 
 --
@@ -2159,6 +2325,27 @@ CREATE INDEX idx_notification_deliveries_notification ON public.notification_del
 --
 
 CREATE INDEX idx_order_items_order ON public.order_items USING btree (order_id);
+
+
+--
+-- Name: idx_order_payment_refunds_payment; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_order_payment_refunds_payment ON public.order_payment_refunds USING btree (order_payment_id);
+
+
+--
+-- Name: idx_order_payments_order; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_order_payments_order ON public.order_payments USING btree (order_id, created_at DESC);
+
+
+--
+-- Name: idx_order_payments_org; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_order_payments_org ON public.order_payments USING btree (organization_id, created_at DESC);
 
 
 --
@@ -2383,6 +2570,13 @@ CREATE UNIQUE INDEX uq_orders_bill_number ON public.orders USING btree (restaura
 --
 
 CREATE UNIQUE INDEX uq_restaurants_invoice_prefix ON public.restaurants USING btree (invoice_prefix) WHERE (invoice_prefix IS NOT NULL);
+
+
+--
+-- Name: uq_rpa_connected_account; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_rpa_connected_account ON public.restaurant_payment_accounts USING btree (razorpay_account_id) WHERE ((status)::text = 'CONNECTED'::text);
 
 
 --
@@ -2678,6 +2872,14 @@ ALTER TABLE ONLY public.org_feature_overrides
 
 ALTER TABLE ONLY public.organization_notes
     ADD CONSTRAINT organization_notes_organization_id_fkey FOREIGN KEY (organization_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: payment_oauth_states payment_oauth_states_organization_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payment_oauth_states
+    ADD CONSTRAINT payment_oauth_states_organization_id_fkey FOREIGN KEY (organization_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
 
 
 --

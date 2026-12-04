@@ -20,6 +20,7 @@ import { AdminModule } from './admin/admin.module.js';
 import { AuditModule } from './audit/audit.module.js';
 import { InventoryModule } from './inventory/inventory.module.js';
 import { SubscriptionsModule } from './subscriptions/subscriptions.module.js';
+import { PaymentsModule } from './payments/payments.module.js';
 import { PlatformModule } from './platform/platform.module.js';
 import { PrivacyModule } from './privacy/privacy.module.js';
 
@@ -92,6 +93,7 @@ import { PrivacyModule } from './privacy/privacy.module.js';
     AuditModule,
     InventoryModule,
     SubscriptionsModule,
+    PaymentsModule,
     PlatformModule,
     PrivacyModule,
     ReportsModule,

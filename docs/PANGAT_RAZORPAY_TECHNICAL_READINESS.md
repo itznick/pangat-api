@@ -1,6 +1,6 @@
 # Pangat — Razorpay technical readiness (restaurant online payments)
 
-**Status:** preparation only. **No Razorpay code has been written, no collection is enabled, and no Razorpay API was called.** This document records what is confirmed, what is not, and the design that follows from the confirmed part. Anything marked **[Open]** is a question for Razorpay, not an assumption to build on. I have **not** invented any Razorpay API behaviour: where a detail is unknown it says so.
+**Status (updated):** the design in this document is now **implemented** (migration 023, `src/payments`) and tested against a fake Razorpay: see `RAZORPAY_VENDOR_PAYMENTS_SETUP.md` for how it works, what Razorpay's documentation confirmed (OAuth endpoints, token lifetimes and rotation, public token for Checkout, webhooks and KYC statuses) and what still needs checking in test mode. It stays off until partner credentials exist. The original preparation note follows. **No Razorpay code had been written, no collection was enabled, and no Razorpay API was called.** This document records what is confirmed, what is not, and the design that follows from the confirmed part. Anything marked **[Open]** is a question for Razorpay, not an assumption to build on. I have **not** invented any Razorpay API behaviour: where a detail is unknown it says so.
 
 ## 1. Confirmed facts (from the Razorpay Technology Partner response the founders received)
 1. Pangat would act as a **Technology Partner (Pure Platform) using OAuth**.

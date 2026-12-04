@@ -46,6 +46,7 @@ class PaymentsDto {
   @IsOptional() @IsBoolean() upi?: boolean;
   @IsOptional() @IsBoolean() payAtCounter?: boolean;
   @IsOptional() @IsBoolean() cod?: boolean;
+  @IsOptional() @IsBoolean() online?: boolean;
 }
 
 export class OperationsDto {

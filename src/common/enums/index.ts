@@ -38,6 +38,8 @@ export enum PaymentMethod {
   UPI_INSTANT     = 'UPI_INSTANT',
   PAY_AT_COUNTER  = 'PAY_AT_COUNTER',
   COD             = 'COD',
+  /** Paid online through the restaurant's own Razorpay account (Technology Partner OAuth) */
+  ONLINE          = 'ONLINE',
 }
 
 export enum ModifierType {

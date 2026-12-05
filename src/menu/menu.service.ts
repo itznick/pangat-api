@@ -2,8 +2,9 @@ import { EventsGateway } from '../events/events.gateway.js';
 import { AuditService } from '../audit/audit.service.js';
 import { Optional, Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
 import { getOrderingStatus, resolveOperations, upiOffered } from '../restaurants/operations.js';
+import { onlineOffered } from '../payments/online-offered.js';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, Repository } from 'typeorm';
+import { DataSource, EntityManager, Repository } from 'typeorm';
 import { MenuItem } from './entities/menu-item.entity.js';
 import { MenuCategory } from './entities/menu-category.entity.js';
 import { Modifier } from './entities/modifier.entity.js';
@@ -28,6 +29,8 @@ export class MenuService {
     private readonly auditService: AuditService,
     @Optional()
     private readonly eventsGateway?: EventsGateway,
+    @Optional()
+    private readonly dataSource?: DataSource,
   ) {}
 
   /**
@@ -66,6 +69,7 @@ export class MenuService {
       order: { name: 'ASC' },
     });
 
+    const onlineOn = this.dataSource ? await onlineOffered(this.dataSource, restaurant) : false;
     return {
       restaurant: {
         id: restaurant.id,
@@ -76,7 +80,8 @@ export class MenuService {
         gstPercentage: Number(restaurant.gstPercentage),
         serviceChargePercentage: Number(restaurant.serviceChargePercentage ?? 0),
         isVegOnly: restaurant.isVegOnly,
-        operations: (() => { const o = resolveOperations(restaurant.operations); return { ...o, payments: { ...o.payments, upi: upiOffered(restaurant) } }; })(),
+        // `upi` and `online` are the EFFECTIVE answers: switched on AND actually usable (confirmed UPI ID / connected Razorpay account)
+        operations: (() => { const o = resolveOperations(restaurant.operations); return { ...o, payments: { ...o.payments, upi: upiOffered(restaurant), online: onlineOn } }; })(),
         ordering: await this.orderingFor(restaurant),
       },
       categories: categories.map((c) => ({

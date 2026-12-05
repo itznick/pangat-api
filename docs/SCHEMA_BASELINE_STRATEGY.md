@@ -11,7 +11,7 @@ We will **not** generate one large `CREATE TABLE` migration and let the runner a
 ## What exists now (all safe, none touches a live database)
 | Piece | What it does |
 |---|---|
-| `docs/schema/reference_schema_after_022.sql` | The structure (no data) produced by the code at migration 022 on a fresh database. A *reference*, not something that runs. |
+| `docs/schema/reference_schema_after_023.sql` | The structure (no data) produced by the code at migration 023 on a fresh database. A *reference*, not something that runs. |
 | `scripts/schema/dump-schema.sh` | Read-only `pg_dump --schema-only` of any database you can read (including production, by a person with access). Changes nothing. |
 | `scripts/schema/compare-schema.sh a.sql b.sql` | Compares two schema dumps and prints structural differences (ignores ordering and noise). Exit 1 on any difference. |
 | `scripts/schema/make-baseline.sh` and `apply-baseline.sh` | Build `docs/schema/baseline_000.sql` from a dump and apply it **only to an empty database**; `apply-baseline.sh` refuses if the application's tables already exist. |
@@ -26,5 +26,5 @@ We will **not** generate one large `CREATE TABLE` migration and let the runner a
 
 ## Honest status
 - Step 1 is **not done** (needs production read access). Step 3's rebuild check is automated and passed on a disposable database. Step 4 is partly in place (informational CI comparison).
-- The reference dump is generated from a development-mode (synchronised) database plus migrations 009 to 022. It is the repository's view of the schema, not production's.
+- The reference dump is generated from a development-mode (synchronised) database plus migrations 009 to 023. It is the repository's view of the schema, not production's.
 - Until step 1 is done, do not claim that production matches the repository.

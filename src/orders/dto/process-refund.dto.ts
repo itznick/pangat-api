@@ -3,10 +3,11 @@ import { Type } from 'class-transformer';
 
 export class ProcessRefundDto {
   @IsNotEmpty()
-  @IsIn(['COUNTER_CASH', 'GATEWAY_VERIFIED'], {
-    message: 'refundMethod must be either COUNTER_CASH or GATEWAY_VERIFIED',
+  @IsIn(['COUNTER_CASH', 'GATEWAY_VERIFIED', 'RAZORPAY'], {
+    message: 'refundMethod must be COUNTER_CASH, GATEWAY_VERIFIED or RAZORPAY',
   })
-  refundMethod: 'COUNTER_CASH' | 'GATEWAY_VERIFIED';
+  /** RAZORPAY = Pangat sends the money back through the restaurant's connected Razorpay account (online payments only). */
+  refundMethod: 'COUNTER_CASH' | 'GATEWAY_VERIFIED' | 'RAZORPAY';
 
   @IsOptional()
   @Type(() => Number)

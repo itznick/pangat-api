@@ -24,7 +24,7 @@ export interface OutletOperations {
   enforceHours: boolean;
   hours: Record<DayKey, DayHours>;
   orderTypes: { dineIn: boolean; takeaway: boolean; delivery: boolean };
-  payments: { upi: boolean; payAtCounter: boolean; cod: boolean };
+  payments: { upi: boolean; payAtCounter: boolean; cod: boolean; /** Guests pay online through the owner's connected Razorpay account (off until the owner switches it on) */ online: boolean };
   /** Typical kitchen time shown to guests, in minutes. */
   avgPrepMinutes: number;
   /** Printed at the bottom of customer receipts. */
@@ -44,7 +44,7 @@ export const DEFAULT_OPERATIONS: OutletOperations = {
   enforceHours: false,
   hours: { sun: day(), mon: day(), tue: day(), wed: day(), thu: day(), fri: day(), sat: day() },
   orderTypes: { dineIn: true, takeaway: true, delivery: true },
-  payments: { upi: true, payAtCounter: true, cod: true },
+  payments: { upi: true, payAtCounter: true, cod: true, online: false },
   avgPrepMinutes: 15,
   receiptFooter: '',
   stewardCanSettle: false,

@@ -94,9 +94,20 @@ function createMockOrdersService(initialOrders = [], options = {}) {
     findByEntity: async () => auditLogs,
   };
 
-  const mockDataSource = {
-    transaction: async (cb) => cb({ findOne: mockMenuItemRepo.findOne, find: async () => [] }),
+  // One manager for every transaction: the row lock is a no-op and getRepository(Order) is the order store above
+  const mockManager = {
+    query: async () => [],
+    getRepository: () => mockOrderRepo,
+    findOne: async (entity, opts) => (entity?.name === 'Restaurant' ? mockRestaurantRepo.findOne(opts) : mockMenuItemRepo.findOne(opts)),
+    find: async () => [],
+    delete: async () => {},
+    save: async (entity, val) => (Array.isArray(val) ? val : mockOrderRepo.save(val)),
+    create: (entity, dto) => ({ ...dto }),
   };
+  const mockDataSource = {
+    transaction: async (cb) => cb(mockManager),
+  };
+  mockOrderRepo.manager = { transaction: (cb) => mockDataSource.transaction(cb) };
 
   const service = new OrdersService(
     mockOrderRepo,

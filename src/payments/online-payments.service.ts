@@ -206,14 +206,23 @@ export class OnlinePaymentsService implements OnModuleInit, OnlineRefunder {
 
     if (claimed.length === 0) {
       // Already handled. If an earlier attempt claimed the payment but stopped before the order was marked paid, finish that now.
-      if (fresh.status === 'CAPTURED' && order.paymentStatus === PaymentStatus.PENDING && order.orderStatus !== OrderStatus.CANCELLED) await this.markOrderPaid(fresh, order);
+      if (fresh.status === 'CAPTURED' && order.paymentStatus === PaymentStatus.PENDING && order.orderStatus !== OrderStatus.CANCELLED) {
+        if (Math.round(Number(order.totalAmount) * 100) === Number(fresh.amountPaise)) await this.markOrderPaid(fresh, order);
+        else await this.refundUnwanted(fresh, 'Payment arrived but the order total changed after payment started');
+      }
       return this.view(fresh, (await this.orderRepo.findOne({ where: { id: op.orderId } })) ?? order);
     }
 
     // Is this money still wanted? Another payment already settled the order, it was paid at the counter, or it was cancelled.
     const other = rowsOf(await this.ds.query(`SELECT 1 FROM order_payments WHERE order_id = $1 AND id <> $2 AND status IN ('CAPTURED','PARTIALLY_REFUNDED','REFUNDED') LIMIT 1`, [op.orderId, op.id]));
-    if (order.orderStatus === OrderStatus.CANCELLED || order.paymentStatus !== PaymentStatus.PENDING || other.length > 0) {
-      const why = order.orderStatus === OrderStatus.CANCELLED ? 'the order was cancelled' : 'the order was already paid';
+    // Staff may have changed the items after the guest opened the payment window: a payment for an old total must never settle the bill
+    const totalChanged = Math.round(Number(order.totalAmount) * 100) !== Number(fresh.amountPaise);
+    if (order.orderStatus === OrderStatus.CANCELLED || order.paymentStatus !== PaymentStatus.PENDING || other.length > 0 || totalChanged) {
+      const why = order.orderStatus === OrderStatus.CANCELLED
+        ? 'the order was cancelled'
+        : totalChanged && order.paymentStatus === PaymentStatus.PENDING && other.length === 0
+          ? 'the order total changed after payment started; please pay the new total'
+          : 'the order was already paid';
       await this.refundUnwanted(fresh, `Payment arrived but ${why}`);
       return this.view((await this.repo.findOne({ where: { id: op.id } })) ?? fresh, order, false, `This order could not take the payment (${why}). It is being refunded.`);
     }

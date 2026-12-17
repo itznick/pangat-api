@@ -10,6 +10,8 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  Matches,
+  MaxLength,
   Min,
   ValidateIf,
   ValidateNested,
@@ -17,30 +19,47 @@ import {
 import { Type } from 'class-transformer';
 import { OrderType, PaymentMethod } from '../../common/enums/index.js';
 
+/** A value the caller actually sent (optional fields are validated whenever they are present). */
+const given = (v: unknown) => v !== undefined && v !== null && v !== '';
+
 export class SelectedModifierDto {
   @IsString()
   @IsNotEmpty()
+  @MaxLength(100)
   name: string;
 
+  /** The add-on group's id, so an option name shared by two groups is never confused. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  modifierId?: string;
+
+  /** Display only: IGNORED by the server, which prices every add-on from the menu. */
+  @IsOptional()
   @Type(() => Number)
   @IsNumber()
   @Min(0)
-  price: number;
+  price?: number;
 }
 
 export class CreateOrderItemDto {
   @IsString()
   @IsNotEmpty()
+  @MaxLength(64)
   menuItemId: string;
 
+  /** Display only: IGNORED by the server, which takes the name from the menu. */
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  name: string;
+  @MaxLength(200)
+  name?: string;
 
+  /** Display only: IGNORED by the server, which takes the price from the menu. */
+  @IsOptional()
   @Type(() => Number)
   @IsNumber()
   @Min(0)
-  price: number;
+  price?: number;
 
   @Type(() => Number)
   @IsInt()
@@ -50,18 +69,21 @@ export class CreateOrderItemDto {
 
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(30)
   @ValidateNested({ each: true })
   @Type(() => SelectedModifierDto)
   selectedModifiers?: SelectedModifierDto[];
 
   @IsOptional()
   @IsString()
+  @MaxLength(500)
   notes?: string;
 }
 
 export class CreateOrderDto {
   @IsString()
   @IsNotEmpty()
+  @MaxLength(120)
   restaurantSlug: string;
 
   @IsOptional()
@@ -72,31 +94,36 @@ export class CreateOrderDto {
   @ValidateIf((o) => !o.orderType || o.orderType === OrderType.DINE_IN)
   @IsString()
   @IsNotEmpty()
+  @MaxLength(20)
   tableNumber?: string;
 
   /** customerName for takeaway pickup or delivery */
-  @ValidateIf((o) => o.orderType === OrderType.TAKEAWAY || o.orderType === OrderType.DELIVERY)
+  @ValidateIf((o) => o.orderType === OrderType.TAKEAWAY || o.orderType === OrderType.DELIVERY || given(o.customerName))
   @IsString()
   @IsNotEmpty()
+  @MaxLength(100)
   customerName?: string;
 
   /** Delivery specific requirements */
   @ValidateIf((o) => o.orderType === OrderType.DELIVERY)
   @IsString()
   @IsNotEmpty()
+  @MaxLength(500)
   deliveryAddress?: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(300)
   deliveryInstructions?: string;
 
   @IsOptional()
   @IsEnum(PaymentMethod)
   paymentMethod?: PaymentMethod;
 
-  @ValidateIf((o) => o.orderType === OrderType.DELIVERY)
+  @ValidateIf((o) => o.orderType === OrderType.DELIVERY || given(o.customerPhone))
   @IsString()
   @IsNotEmpty()
+  @Matches(/^\+?[0-9][0-9 -]{6,18}$/, { message: 'Enter a valid phone number' })
   customerPhone?: string;
 
   /** The diner ticked "I agree to the Privacy Notice". Required whenever a name, phone number or address is given. */

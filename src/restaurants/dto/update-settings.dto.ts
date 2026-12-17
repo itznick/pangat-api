@@ -49,6 +49,11 @@ class PaymentsDto {
   @IsOptional() @IsBoolean() online?: boolean;
 }
 
+class DeliveryDto {
+  @IsOptional() @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) @Max(1000) feeRupees?: number;
+  @IsOptional() @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) @Max(100000) minOrderRupees?: number;
+}
+
 export class OperationsDto {
   @IsOptional() @IsBoolean() acceptingOrders?: boolean;
   @IsOptional() @IsString() @MaxLength(200) pausedMessage?: string;
@@ -59,6 +64,7 @@ export class OperationsDto {
   @IsOptional() @IsInt() @Min(1) @Max(180) avgPrepMinutes?: number;
   @IsOptional() @IsString() @MaxLength(240) receiptFooter?: string;
   @IsOptional() @IsBoolean() stewardCanSettle?: boolean;
+  @IsOptional() @ValidateNested() @Type(() => DeliveryDto) delivery?: DeliveryDto;
 }
 
 export class UpdateSettingsDto {

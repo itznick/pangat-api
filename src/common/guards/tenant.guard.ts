@@ -111,56 +111,39 @@ export class TenantGuard implements CanActivate {
           }
         }
       }
+    }
 
-      // Check for conflict: If client supplied a conflicting restaurantId in query or body,
-      // strictly reject to prevent cross-tenant parameter spoofing.
-      const clientSuppliedRestaurantId = query?.restaurantId || body?.restaurantId;
-      if (
-        clientSuppliedRestaurantId &&
-        String(clientSuppliedRestaurantId).trim() !== targetRestaurantId
-      ) {
-        throw new ForbiddenException(
-          'Tenant conflict: Target resource does not belong to the specified restaurant',
-        );
-      }
+    // 2. Every OTHER restaurant identifier the caller supplied (restaurantId in query or body, restaurantSlug in
+    // query or body, :slug / :restaurantSlug in the path) must name the SAME outlet. Handlers act on whichever of
+    // these they read, so letting any one of them differ from the one we authorise is a cross-tenant hole (T-015).
+    const suppliedIds = [query?.restaurantId, body?.restaurantId]
+      .filter((v) => v !== undefined && v !== null && v !== '')
+      .map((v) => this.singleValue(v, 'restaurantId'));
+    const suppliedSlugs = [query?.restaurantSlug, body?.restaurantSlug, params?.slug, params?.restaurantSlug]
+      .filter((v) => v !== undefined && v !== null && v !== '')
+      .map((v) => this.singleValue(v, 'restaurantSlug'));
 
-      const clientSuppliedSlug =
-        query?.restaurantSlug || body?.restaurantSlug || params?.slug || params?.restaurantSlug;
-      if (clientSuppliedSlug) {
-        const cleanSlug = String(clientSuppliedSlug).trim().toLowerCase();
-        const slugRest = await this.dataSource.getRepository(Restaurant).findOne({
-          where: [{ slug: cleanSlug }, { slug: String(clientSuppliedSlug).trim() }],
-        });
-        if (slugRest && slugRest.id !== targetRestaurantId) {
-          throw new ForbiddenException(
-            'Tenant conflict: Target resource does not belong to the specified restaurant',
-          );
-        }
+    const resolvedIds = new Set<string>();
+    if (targetRestaurantId) resolvedIds.add(targetRestaurantId);
+    for (const id of suppliedIds) resolvedIds.add(id);
+    for (const slug of suppliedSlugs) {
+      const cleanSlug = slug.toLowerCase();
+      const restaurant = await this.dataSource.getRepository(Restaurant).findOne({
+        where: [{ slug: cleanSlug }, { slug }],
+      });
+      if (!restaurant) {
+        throw new NotFoundException(`Target restaurant '${slug}' not found`);
       }
-    } else {
-      // 2. No route resource ID (e.g. collection listings, create operations)
-      if (query?.restaurantId) {
-        targetRestaurantId = String(query.restaurantId).trim();
-      } else if (body?.restaurantId) {
-        targetRestaurantId = String(body.restaurantId).trim();
-      }
+      resolvedIds.add(restaurant.id);
+    }
 
-      const targetSlug =
-        query?.restaurantSlug ||
-        body?.restaurantSlug ||
-        params?.slug ||
-        params?.restaurantSlug;
-
-      if (!targetRestaurantId && targetSlug) {
-        const cleanSlug = String(targetSlug).trim().toLowerCase();
-        const restaurant = await this.dataSource.getRepository(Restaurant).findOne({
-          where: [{ slug: cleanSlug }, { slug: String(targetSlug).trim() }],
-        });
-        if (!restaurant) {
-          throw new NotFoundException(`Target restaurant '${targetSlug}' not found`);
-        }
-        targetRestaurantId = restaurant.id;
-      }
+    if (resolvedIds.size > 1) {
+      throw new ForbiddenException(
+        'Tenant conflict: Target resource does not belong to the specified restaurant',
+      );
+    }
+    if (!targetRestaurantId && resolvedIds.size === 1) {
+      targetRestaurantId = [...resolvedIds][0];
     }
 
     // STRICT FAIL-CLOSED: Target restaurant must be definitively resolved
@@ -174,6 +157,7 @@ export class TenantGuard implements CanActivate {
     // Staff (CHEF, CASHIER, STORE_MANAGER, STEWARD) strictly limited to their assigned restaurant
     if (user.restaurantId && user.restaurantId === targetRestaurantId) {
       await this.assertSubscriptionAllows(request, user.organizationId ?? null, targetRestaurantId);
+      request.tenantRestaurantId = targetRestaurantId;
       return true;
     }
 
@@ -184,6 +168,7 @@ export class TenantGuard implements CanActivate {
       });
       if (targetRest && targetRest.organizationId === user.organizationId) {
         await this.assertSubscriptionAllows(request, targetRest.organizationId, targetRestaurantId);
+        request.tenantRestaurantId = targetRestaurantId;
         return true;
       }
     }
@@ -192,6 +177,14 @@ export class TenantGuard implements CanActivate {
     throw new ForbiddenException(
       'Access denied: You do not have permission to access records for this restaurant',
     );
+  }
+
+  /** A repeated query key (?restaurantId=a&restaurantId=b) arrives as an array; refuse it instead of guessing. */
+  private singleValue(value: unknown, name: string): string {
+    if (Array.isArray(value) || (typeof value === 'object' && value !== null)) {
+      throw new ForbiddenException(`Tenant conflict: '${name}' must be supplied once`);
+    }
+    return String(value).trim();
   }
 
   /**

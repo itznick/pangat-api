@@ -34,6 +34,8 @@ export interface OutletOperations {
    * stewards also take payment can switch this on; the switch itself is recorded in the activity log.
    */
   stewardCanSettle: boolean;
+  /** Delivery pricing, set per outlet (T-007). The server charges exactly this; the guest screen only displays it. */
+  delivery: { feeRupees: number; minOrderRupees: number };
 }
 
 const day = (open = '09:00', close = '23:00'): DayHours => ({ closed: false, open, close });
@@ -48,6 +50,8 @@ export const DEFAULT_OPERATIONS: OutletOperations = {
   avgPrepMinutes: 15,
   receiptFooter: '',
   stewardCanSettle: false,
+  // Rs 30 was the hard-coded fee before it became a setting, so existing outlets keep charging what they did
+  delivery: { feeRupees: 30, minOrderRupees: 0 },
 };
 
 /** Fill any missing keys so older outlets (with `null` / partial JSON) behave like defaults. */
@@ -61,6 +65,7 @@ export function resolveOperations(raw?: Partial<OutletOperations> | null): Outle
     hours,
     orderTypes: { ...DEFAULT_OPERATIONS.orderTypes, ...(r.orderTypes ?? {}) },
     payments: { ...DEFAULT_OPERATIONS.payments, ...(r.payments ?? {}) },
+    delivery: { ...DEFAULT_OPERATIONS.delivery, ...(r.delivery ?? {}) },
   };
 }
 

@@ -13,7 +13,8 @@ import {
   Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, EntityManager, Repository } from 'typeorm';
+import { InsufficientStockException } from './insufficient-stock.exception.js';
 import { Ingredient } from './entities/ingredient.entity.js';
 import { StockMovement } from './entities/stock-movement.entity.js';
 import { Recipe } from './entities/recipe.entity.js';
@@ -29,6 +30,11 @@ import { StockMovementQueryDto } from './dto/stock-movement-query.dto.js';
 import { CreateRecipeDto } from './dto/create-recipe.dto.js';
 import { AuditAction, StockMovementType, UnitOfMeasure } from '../common/enums/index.js';
 import { decideFeature, getOrgAccess } from '../subscriptions/subscription-access.js';
+
+/** Duck-typed so test doubles of the manager count too. */
+function isEntityManager(v: unknown): v is EntityManager {
+  return Boolean(v) && typeof (v as any).query === 'function' && typeof (v as any).getRepository === 'function';
+}
 
 @Injectable()
 export class InventoryService {
@@ -102,13 +108,15 @@ export class InventoryService {
       return;
     }
     const result = await this._deductInventoryForOrder(...args);
-    await this.syncDishAvailability(args[0] as string);
+    // Inside the caller's transaction the stock is not committed yet: the caller runs syncDishAvailability after commit
+    if (!isEntityManager(args[args.length - 1])) await this.syncDishAvailability(args[0] as string);
     return result;
   }
 
   async reverseInventoryForCancelledOrder(...args: Parameters<InventoryService['_reverseInventoryForCancelledOrder']>): ReturnType<InventoryService['_reverseInventoryForCancelledOrder']> {
     const result = await this._reverseInventoryForCancelledOrder(...args);
-    await this.syncDishAvailability(args[0] as string);
+    // Inside the caller's transaction the stock is not committed yet: the caller runs syncDishAvailability after commit
+    if (!isEntityManager(args[args.length - 1])) await this.syncDishAvailability(args[0] as string);
     return result;
   }
 
@@ -118,7 +126,8 @@ export class InventoryService {
       return;
     }
     const result = await this._adjustInventoryForOrderEdit(...args);
-    await this.syncDishAvailability(args[0] as string);
+    // Inside the caller's transaction the stock is not committed yet: the caller runs syncDishAvailability after commit
+    if (!isEntityManager(args[args.length - 1])) await this.syncDishAvailability(args[0] as string);
     return result;
   }
 
@@ -790,6 +799,7 @@ export class InventoryService {
     restaurantId: string,
     orderId: string,
     orderItems: Array<{ menuItemId: string; quantity: number; name?: string }>,
+    outerManager?: EntityManager,
   ): Promise<void> {
     const restaurant = await this.restaurantRepo.findOne({ where: { id: restaurantId } });
     if (!restaurant || !restaurant.autoDeductInventory) {
@@ -865,9 +875,13 @@ export class InventoryService {
     // Sort ingredient IDs alphabetically to prevent deadlocks
     const sortedIngredientIds = Array.from(requiredAmounts.keys()).sort();
 
-    const queryRunner = this.dataSource.createQueryRunner();
-    await queryRunner.connect();
-    await queryRunner.startTransaction();
+    // With an outer transaction (the order's own) the stock change commits or rolls back WITH the order (T-043).
+    const queryRunner = outerManager ? null : this.dataSource.createQueryRunner();
+    if (queryRunner) {
+      await queryRunner.connect();
+      await queryRunner.startTransaction();
+    }
+    const txManager: EntityManager = outerManager ?? queryRunner!.manager;
 
     try {
       const recordedMovements: StockMovement[] = [];
@@ -877,7 +891,7 @@ export class InventoryService {
         const movementKey = `ord-deduct-${orderId}-${ingredientId}`;
 
         // Check idempotency first
-        const existingMovement = await queryRunner.manager.findOne(StockMovement, {
+        const existingMovement = await txManager.findOne(StockMovement, {
           where: { idempotencyKey: movementKey },
         });
         if (existingMovement) {
@@ -885,7 +899,7 @@ export class InventoryService {
         }
 
         // Lock ingredient row
-        const lockedIng = await queryRunner.manager
+        const lockedIng = await txManager
           .createQueryBuilder(Ingredient, 'i')
           .setLock('pessimistic_write')
           .where('i.id = :id AND i.restaurant_id = :restaurantId', {
@@ -901,18 +915,19 @@ export class InventoryService {
         const currentStock = Number(lockedIng.currentStock);
         if (currentStock < req.requiredQty) {
           const dishList = Array.from(req.itemNames).join(', ');
-          throw new BadRequestException(
+          throw new InsufficientStockException(
             `Insufficient stock for '${lockedIng.name}' to fulfill ${dishList}. Available: ${currentStock} ${lockedIng.unit}, Required: ${req.requiredQty} ${lockedIng.unit}.`,
+            Array.from(req.itemNames),
           );
         }
 
         const balanceAfter = Math.round((currentStock - req.requiredQty) * 1000) / 1000;
         lockedIng.currentStock = balanceAfter;
-        await queryRunner.manager.save(Ingredient, lockedIng);
+        await txManager.save(Ingredient, lockedIng);
 
         const versionSummary = Array.from(req.recipeVersions).join(',');
         const itemSummary = Array.from(req.itemNames).join(', ');
-        const movement = queryRunner.manager.create(StockMovement, {
+        const movement = txManager.create(StockMovement, {
           restaurantId,
           ingredientId,
           type: StockMovementType.ORDER_CONSUMPTION,
@@ -923,19 +938,19 @@ export class InventoryService {
           idempotencyKey: movementKey,
         });
 
-        const savedMov = await queryRunner.manager.save(StockMovement, movement);
+        const savedMov = await txManager.save(StockMovement, movement);
         recordedMovements.push(savedMov);
       }
 
-      await queryRunner.commitTransaction();
+      if (queryRunner) await queryRunner.commitTransaction();
 
       // Automatic deductions are recorded line by line in stock_movements (with the order id): a second summary row in the
       // audit log only repeated a count and buried the manual changes people actually need to review.
     } catch (err) {
-      await queryRunner.rollbackTransaction();
+      if (queryRunner) await queryRunner.rollbackTransaction();
       throw err;
     } finally {
-      await queryRunner.release();
+      if (queryRunner) await queryRunner.release();
     }
   }
 
@@ -948,78 +963,62 @@ export class InventoryService {
     orderId: string,
     actor?: any,
     reason?: string,
+    outerManager?: EntityManager,
   ): Promise<void> {
-    // Find all consumption movements for this order
-    const consumptionMovements = await this.stockMovementRepo.find({
-      where: {
-        restaurantId,
-        referenceOrderId: orderId,
-        type: StockMovementType.ORDER_CONSUMPTION,
-      },
-    });
-
-    if (!consumptionMovements || consumptionMovements.length === 0) {
-      return; // Nothing was deducted for this order
+    const queryRunner = outerManager ? null : this.dataSource.createQueryRunner();
+    if (queryRunner) {
+      await queryRunner.connect();
+      await queryRunner.startTransaction();
     }
-
-    const queryRunner = this.dataSource.createQueryRunner();
-    await queryRunner.connect();
-    await queryRunner.startTransaction();
+    const txManager: EntityManager = outerManager ?? queryRunner!.manager;
 
     try {
-      const restoredMovements: StockMovement[] = [];
+      // Restore what the order STILL holds, per ingredient: every consumption (creation and edits) minus everything already given
+      // back (edit restores and earlier reversals). Restoring each consumption row on its own over-restored stock after an edit had
+      // already returned part of it, and a net figure is idempotent by nature: once restored, the net is zero.
+      const held = new Map<string, number>();
+      for (const type of [StockMovementType.ORDER_CONSUMPTION, StockMovementType.ORDER_CANCELLATION_REVERSAL]) {
+        const movs = await txManager.find(StockMovement, { where: { restaurantId, referenceOrderId: orderId, type } });
+        for (const m of movs) held.set(m.ingredientId, (held.get(m.ingredientId) || 0) + Number(m.quantity));
+      }
+      const rows = [...held.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([ingredient_id, net]) => ({ ingredient_id, net }));
 
-      for (const mov of consumptionMovements) {
-        const reversalKey = `ord-rev-${orderId}-${mov.id}`;
+      for (const row of rows) {
+        const outstanding = Math.round(-Number(row.net) * 1000) / 1000; // consumption is stored negative
+        if (!(outstanding > 0)) continue;
 
-        // Check idempotency: ensure exact-once reversal
-        const existingReversal = await queryRunner.manager.findOne(StockMovement, {
-          where: { idempotencyKey: reversalKey },
-        });
-        if (existingReversal) {
-          continue;
-        }
-
-        const lockedIng = await queryRunner.manager
+        const lockedIng = await txManager
           .createQueryBuilder(Ingredient, 'i')
           .setLock('pessimistic_write')
-          .where('i.id = :id AND i.restaurant_id = :restaurantId', {
-            id: mov.ingredientId,
-            restaurantId,
-          })
+          .where('i.id = :id AND i.restaurant_id = :restaurantId', { id: row.ingredient_id, restaurantId })
           .getOne();
-
         if (!lockedIng) continue;
 
-        const returnQty = Math.abs(Number(mov.quantity));
-        const newBalance = Math.round((Number(lockedIng.currentStock) + returnQty) * 1000) / 1000;
+        const newBalance = Math.round((Number(lockedIng.currentStock) + outstanding) * 1000) / 1000;
         lockedIng.currentStock = newBalance;
-        await queryRunner.manager.save(Ingredient, lockedIng);
+        await txManager.save(Ingredient, lockedIng);
 
-        const reversal = queryRunner.manager.create(StockMovement, {
+        const reversal = txManager.create(StockMovement, {
           restaurantId,
-          ingredientId: mov.ingredientId,
+          ingredientId: row.ingredient_id,
           type: StockMovementType.ORDER_CANCELLATION_REVERSAL,
-          quantity: returnQty,
+          quantity: outstanding,
           balanceAfter: newBalance,
           reason: reason || `Stock restored from cancelled order ${orderId} (Prior to preparation)`,
           referenceOrderId: orderId,
           actorStaffId: actor?.id || null,
-          idempotencyKey: reversalKey,
+          idempotencyKey: `ord-rev-${orderId}-${row.ingredient_id}`,
         });
-
-        const saved = await queryRunner.manager.save(StockMovement, reversal);
-        restoredMovements.push(saved);
+        await txManager.save(StockMovement, reversal);
       }
 
-      await queryRunner.commitTransaction();
-
-      // Same for restores: stock_movements holds the detail and the order's own cancellation audit explains why.
+      if (queryRunner) await queryRunner.commitTransaction();
+      // stock_movements holds the detail and the order's own cancellation audit explains why.
     } catch (err) {
-      await queryRunner.rollbackTransaction();
+      if (queryRunner) await queryRunner.rollbackTransaction();
       throw err;
     } finally {
-      await queryRunner.release();
+      if (queryRunner) await queryRunner.release();
     }
   }
 
@@ -1035,6 +1034,7 @@ export class InventoryService {
     previousItems: Array<{ menuItemId: string; quantity: number; name?: string }>,
     newItems: Array<{ menuItemId: string; quantity: number; name?: string }>,
     actor?: any,
+    outerManager?: EntityManager,
   ): Promise<void> {
     const restaurant = await this.restaurantRepo.findOne({ where: { id: restaurantId } });
     if (!restaurant || !restaurant.autoDeductInventory) {
@@ -1123,9 +1123,13 @@ export class InventoryService {
     }
 
     const sortedIngredientIds = Array.from(ingredientDeltas.keys()).sort();
-    const queryRunner = this.dataSource.createQueryRunner();
-    await queryRunner.connect();
-    await queryRunner.startTransaction();
+    // With an outer transaction (the order's own) the stock change commits or rolls back WITH the order (T-043).
+    const queryRunner = outerManager ? null : this.dataSource.createQueryRunner();
+    if (queryRunner) {
+      await queryRunner.connect();
+      await queryRunner.startTransaction();
+    }
+    const txManager: EntityManager = outerManager ?? queryRunner!.manager;
 
     try {
       const editTimestamp = Date.now();
@@ -1134,7 +1138,7 @@ export class InventoryService {
         const deltaInfo = ingredientDeltas.get(ingredientId)!;
         if (deltaInfo.deltaQty === 0) continue;
 
-        const lockedIng = await queryRunner.manager
+        const lockedIng = await txManager
           .createQueryBuilder(Ingredient, 'i')
           .setLock('pessimistic_write')
           .where('i.id = :id AND i.restaurant_id = :restaurantId', {
@@ -1152,17 +1156,17 @@ export class InventoryService {
         if (deltaInfo.deltaQty > 0) {
           // Additional consumption
           if (currentStock < deltaInfo.deltaQty) {
-            const dishList = Array.from(deltaInfo.itemNames).join(', ');
-            throw new BadRequestException(
+            throw new InsufficientStockException(
               `Insufficient stock for '${lockedIng.name}' to fulfill edited order. Available: ${currentStock} ${lockedIng.unit}, Additional Required: ${deltaInfo.deltaQty} ${lockedIng.unit}.`,
+              Array.from(deltaInfo.itemNames),
             );
           }
 
           const balanceAfter = Math.round((currentStock - deltaInfo.deltaQty) * 1000) / 1000;
           lockedIng.currentStock = balanceAfter;
-          await queryRunner.manager.save(Ingredient, lockedIng);
+          await txManager.save(Ingredient, lockedIng);
 
-          const movement = queryRunner.manager.create(StockMovement, {
+          const movement = txManager.create(StockMovement, {
             restaurantId,
             ingredientId,
             type: StockMovementType.ORDER_CONSUMPTION,
@@ -1173,15 +1177,15 @@ export class InventoryService {
             actorStaffId: actor?.id || null,
             idempotencyKey: `ord-edit-deduct-${orderId}-${ingredientId}-${editTimestamp}`,
           });
-          await queryRunner.manager.save(StockMovement, movement);
+          await txManager.save(StockMovement, movement);
         } else {
           // Return unneeded stock (deltaQty < 0)
           const returnQty = Math.abs(deltaInfo.deltaQty);
           const balanceAfter = Math.round((currentStock + returnQty) * 1000) / 1000;
           lockedIng.currentStock = balanceAfter;
-          await queryRunner.manager.save(Ingredient, lockedIng);
+          await txManager.save(Ingredient, lockedIng);
 
-          const movement = queryRunner.manager.create(StockMovement, {
+          const movement = txManager.create(StockMovement, {
             restaurantId,
             ingredientId,
             type: StockMovementType.ORDER_CANCELLATION_REVERSAL,
@@ -1192,16 +1196,16 @@ export class InventoryService {
             actorStaffId: actor?.id || null,
             idempotencyKey: `ord-edit-restore-${orderId}-${ingredientId}-${editTimestamp}`,
           });
-          await queryRunner.manager.save(StockMovement, movement);
+          await txManager.save(StockMovement, movement);
         }
       }
 
-      await queryRunner.commitTransaction();
+      if (queryRunner) await queryRunner.commitTransaction();
     } catch (err) {
-      await queryRunner.rollbackTransaction();
+      if (queryRunner) await queryRunner.rollbackTransaction();
       throw err;
     } finally {
-      await queryRunner.release();
+      if (queryRunner) await queryRunner.release();
     }
   }
 }

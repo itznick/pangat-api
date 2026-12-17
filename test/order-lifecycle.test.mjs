@@ -277,7 +277,11 @@ describe('Feature 1 — Suite 1: Order State Transitions & Regressions', () => {
 
 describe('Feature 1 — Suite 2: Order Item Editing (Option A: Conservative)', () => {
   const menuItems = {
-    'item-1': { id: 'item-1', name: 'Paneer Tikka', price: 250, isAvailable: true, restaurantId: 'rest-uuid-1' },
+    // add-on groups come with the dish (the service loads them as the dish's `modifiers` relation)
+    'item-1': {
+      id: 'item-1', name: 'Paneer Tikka', price: 250, isAvailable: true, restaurantId: 'rest-uuid-1',
+      modifiers: [{ id: 'mod-1', menuItemId: 'item-1', name: 'Cheese Topping', type: 'MULTIPLE', isRequired: false, options: [{ name: 'Cheese Topping', price: 30 }] }],
+    },
     'item-2': { id: 'item-2', name: 'Butter Naan', price: 40, isAvailable: true, restaurantId: 'rest-uuid-1' },
     'item-out': { id: 'item-out', name: 'Mango Lassi', price: 80, isAvailable: false, restaurantId: 'rest-uuid-1' },
   };
@@ -370,7 +374,57 @@ describe('Feature 1 — Suite 2: Order Item Editing (Option A: Conservative)', (
           'rest-uuid-1',
           steward,
         ),
-      (err) => err.status === 400 && /currently out of stock/.test(err.message),
+      (err) => err.status === 400 && /out of stock/.test(err.message),
+    );
+  });
+});
+
+describe('Feature 1 — Suite 2b: Staff edits cannot invent prices (T-006)', () => {
+  const menuItems = {
+    'item-1': {
+      id: 'item-1', name: 'Paneer Tikka', price: 250, isAvailable: true, restaurantId: 'rest-uuid-1',
+      modifiers: [{ id: 'mod-1', menuItemId: 'item-1', name: 'Extras', type: 'MULTIPLE', isRequired: false, options: [{ name: 'Cheese', price: 30 }] }],
+    },
+    'item-sold': { id: 'item-sold', name: 'Lassi', price: 80, isAvailable: false, restaurantId: 'rest-uuid-1' },
+  };
+  const base = () => ({
+    id: 'ORD-260', restaurantId: 'rest-uuid-1', tableNumber: 'T01', orderStatus: OrderStatus.RECEIVED, paymentStatus: PaymentStatus.PENDING,
+    subtotal: 330, gstAmount: 16.5, totalAmount: 346.5,
+    items: [
+      { id: 'a', menuItemId: 'item-1', name: 'Paneer Tikka', price: 250, quantity: 1, selectedModifiers: [] },
+      { id: 'b', menuItemId: 'item-sold', name: 'Lassi', price: 80, quantity: 1, selectedModifiers: [] },
+    ],
+  });
+  const steward = { id: 'staff-2', role: StaffRole.STEWARD };
+
+  it('refuses an add-on that is not on the menu instead of charging the price sent by the client', async () => {
+    const { service } = createMockOrdersService(base(), { menuItems });
+    await assert.rejects(
+      () => service.editItems('ORD-260', { items: [{ menuItemId: 'item-1', quantity: 1, selectedModifiers: [{ name: 'Gold Leaf', price: 1 }] }] }, 'rest-uuid-1', steward),
+      (err) => err.status === 400 && /Invalid modifier selection 'Gold Leaf'/.test(err.message),
+    );
+  });
+
+  it('keeps a dish that sold out after it was ordered, but does not allow more of it', async () => {
+    const { service } = createMockOrdersService(base(), { menuItems });
+    const kept = await service.editItems('ORD-260', { items: [
+      { menuItemId: 'item-1', quantity: 2 },
+      { menuItemId: 'item-sold', quantity: 1 },
+    ] }, 'rest-uuid-1', steward);
+    assert.equal(kept.subtotal, 580); // 2 x 250 + 80, all from the menu
+
+    const { service: s2 } = createMockOrdersService(base(), { menuItems });
+    await assert.rejects(
+      () => s2.editItems('ORD-260', { items: [{ menuItemId: 'item-sold', quantity: 2 }] }, 'rest-uuid-1', steward),
+      (err) => err.status === 400 && /out of stock/.test(err.message),
+    );
+  });
+
+  it('refuses edits once the order is paid', async () => {
+    const { service } = createMockOrdersService({ ...base(), paymentStatus: PaymentStatus.PAID }, { menuItems });
+    await assert.rejects(
+      () => service.editItems('ORD-260', { items: [{ menuItemId: 'item-1', quantity: 1 }] }, 'rest-uuid-1', steward),
+      (err) => err.status === 400 && /already paid/.test(err.message),
     );
   });
 });

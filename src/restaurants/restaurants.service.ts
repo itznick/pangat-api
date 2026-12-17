@@ -314,6 +314,7 @@ export class RestaurantsService {
         hours: { ...current.hours, ...(operations.hours ?? {}) },
         orderTypes: { ...current.orderTypes, ...(operations.orderTypes ?? {}) },
         payments: { ...current.payments, ...(operations.payments ?? {}) },
+        delivery: { ...current.delivery, ...(operations.delivery ? definedOnly(operations.delivery) : {}) },
       } as typeof current;
     }
     const saved = await this.restaurantRepo.manager.transaction(async (em) => {

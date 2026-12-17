@@ -338,11 +338,13 @@ export class OrdersService {
 
     // The order and its stock deduction are ONE transaction (T-043): either both happen or neither does, and the kitchen is only told
     // about an order once it is committed.
+    // Decided BEFORE the transaction: inside it every query must use its one connection, or concurrent orders exhaust the pool (T-074)
+    const deductStock = this.inventoryService ? await this.inventoryService.isInventoryEntitled(restaurant.id) : false;
     let savedOrder: Order;
     try {
       savedOrder = await this.dataSource.transaction(async (em) => {
         const persisted = await em.getRepository(Order).save(order);
-        if (this.inventoryService) {
+        if (this.inventoryService && deductStock) {
           await this.inventoryService.deductInventoryForOrder(
             restaurant.id,
             persisted.id,
@@ -395,7 +397,10 @@ export class OrdersService {
     restaurant: { id: string; name?: string | null },
     items: CreateOrderDto['items'],
     allowUnavailable: Map<string, number> = new Map(),
+    manager?: EntityManager,
   ): Promise<{ orderItems: OrderItem[]; subtotalPaise: number }> {
+    // Inside a transaction, read on its connection (T-074)
+    const menuItems = manager ? manager.getRepository(MenuItem) : this.menuItemRepo;
     if (!Array.isArray(items) || items.length === 0) {
       throw new BadRequestException('Order must contain at least one item');
     }
@@ -404,7 +409,7 @@ export class OrdersService {
       const id = String(rawId ?? '').trim();
       if (!cache.has(id)) {
         try {
-          cache.set(id, await this.menuItemRepo.findOne({ where: { id }, relations: { modifiers: true } }));
+          cache.set(id, await menuItems.findOne({ where: { id }, relations: { modifiers: true } }));
         } catch (err) {
           // A malformed id reaching the uuid column is the caller's mistake (400), never a server error
           if ((err as any)?.code === '22P02') cache.set(id, null);
@@ -1059,6 +1064,8 @@ export class OrdersService {
     }
 
     let lockedSlug: string | undefined;
+    // Decided BEFORE the transaction so nothing inside it needs a second pool connection (T-074)
+    const adjustStock = this.inventoryService ? await this.inventoryService.isInventoryEntitled(order.restaurantId) : false;
     const updatedOrder = await this.dataSource.transaction(async (manager) => {
       // Decide on the LOCKED row: an edit racing a payment, a status change or another edit sees the other's result
       const locked = await this.lockOrder(manager, order.id);
@@ -1077,7 +1084,7 @@ export class OrdersService {
       }
       // Same pricing rules as guest ordering: unknown add-ons are refused, never priced from the request (T-006)
       const { orderItems: newItems, subtotalPaise } = await this.priceLines(
-        { id: locked.restaurantId, name: locked.restaurant?.name }, dto.items, alreadyOrdered);
+        { id: locked.restaurantId, name: locked.restaurant?.name }, dto.items, alreadyOrdered, manager);
       for (const i of newItems) i.orderId = locked.id;
 
       // Snapshot previous items for exact delta inventory adjustment
@@ -1104,7 +1111,7 @@ export class OrdersService {
       const previousItemsCount = locked.items?.length || 0;
 
       // Adjust inventory by quantity difference only, inside this transaction (no duplicate deductions or ghost balances)
-      if (this.inventoryService) {
+      if (this.inventoryService && adjustStock) {
         await this.inventoryService.adjustInventoryForOrderEdit(
           locked.restaurantId,
           locked.id,

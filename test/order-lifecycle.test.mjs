@@ -114,7 +114,7 @@ function createMockOrdersService(initialOrder, options = {}) {
           }
           return [];
         },
-        getRepository: () => ({
+        getRepository: (entity) => (entity?.name === 'MenuItem' ? mockMenuItemRepo : {
           // the locked re-read: the current committed order
           findOne: async ({ where }) => (currentOrder && currentOrder.id === where.id ? currentOrder : null),
           save: async (val) => {

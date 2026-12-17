@@ -202,3 +202,49 @@ describe('Weighted average ingredient cost (T-045)', () => {
     assert.equal(weightedAverageCost(4, 0, 6, 30), 30);
   });
 });
+
+describe('T-074: inventory work inside the order transaction stays on its one connection', async () => {
+  const { InventoryService } = await import('../dist/inventory/inventory.service.js');
+  const boom = (what) => new Proxy({}, { get: () => () => { throw new Error(`second pool connection used: ${what}`); } });
+
+  it('deducts, adjusts and reverses using only the passed manager', async () => {
+    const svc = new InventoryService(
+      boom('ingredientRepo'), boom('stockMovementRepo'), boom('recipeRepo'), boom('recipeIngredientRepo'),
+      boom('restaurantRepo'), boom('menuItemRepo'), { record: async () => ({}) }, boom('dataSource'),
+    );
+    const seen = [];
+    const em = {
+      query: async () => [],
+      find: async () => [],
+      getRepository: (entity) => {
+        seen.push(entity.name);
+        if (entity.name === 'Restaurant') return { findOne: async () => ({ id: 'r1', autoDeductInventory: true }) };
+        if (entity.name === 'Recipe') return { find: async () => [] };
+        throw new Error('unexpected repository ' + entity.name);
+      },
+    };
+    await svc.deductInventoryForOrder('r1', 'o1', [{ menuItemId: 'm1', quantity: 2 }], em);
+    await svc.adjustInventoryForOrderEdit('r1', 'o1', [{ menuItemId: 'm1', quantity: 2 }], [{ menuItemId: 'm1', quantity: 3 }], null, em);
+    await svc.reverseInventoryForCancelledOrder('r1', 'o1', null, 'test', em);
+    assert.ok(seen.includes('Restaurant') && seen.includes('Recipe'));
+  });
+});
+
+describe('T-075: per-device sign-in locks can be seen and cleared', async () => {
+  const locks = await import('../dist/auth/login-device-locks.js');
+
+  it('lists a locked device and clears every device of that account only', () => {
+    const lim = locks.loginDeviceLimiter(5, 15);
+    for (let i = 0; i < 5; i++) {
+      lim.fail(locks.loginDeviceKey('staff-a', '1.1.1.1'));
+      lim.fail(locks.loginDeviceKey('staff-a', '2.2.2.2'));
+      lim.fail(locks.loginDeviceKey('staff-b', '1.1.1.1'));
+    }
+    const listed = locks.deviceLockedAccounts();
+    assert.ok(listed.has('staff-a') && listed.has('staff-b'));
+    assert.equal(locks.clearLoginDeviceLocks('staff-a'), 2);
+    assert.equal(lim.retryAfterSeconds(locks.loginDeviceKey('staff-a', '1.1.1.1')), 0);
+    assert.ok(lim.retryAfterSeconds(locks.loginDeviceKey('staff-b', '1.1.1.1')) > 0, 'another account stays locked');
+    assert.equal(locks.clearLoginDeviceLocks('staff-b'), 1);
+  });
+});

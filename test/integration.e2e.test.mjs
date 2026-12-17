@@ -97,13 +97,19 @@ describe('Authentication & account security', () => {
     assert.equal(a.body.message?.toString(), b.body.message?.toString());
   });
 
-  it('locks an account after 5 wrong passwords (429), even for the right password, until it expires', async () => {
+  it('locks the guessing device after 5 wrong passwords (429), even for the right password, but not the owner\'s other devices (T-021)', async () => {
     const victim = await onboard('lock');
-    for (let i = 0; i < 5; i++) assert.equal((await login(victim.email, 'bad-password-x')).status, 401);
-    const locked = await login(victim.email, PW);
-    assert.equal(locked.status, 429);
+    const from = (ip) => ({ headers: { 'x-forwarded-for': ip } });
+    const loginFrom = (ip, password) => call('POST', '/auth/login', { body: { email: victim.email, password }, ...from(ip) });
+    for (let i = 0; i < 5; i++) assert.equal((await loginFrom('203.0.113.7', 'bad-password-x')).status, 401);
+    assert.equal((await loginFrom('203.0.113.7', PW)).status, 429, 'the guessing device stays locked even with the right password');
+    assert.equal((await loginFrom('198.51.100.9', PW)).status, 200, 'the owner can still sign in from another device');
+    // The account-wide lock still exists for a spread-out attack and clears when it expires (simulated here)
+    await db.query('UPDATE staff SET failed_login_count = 49 WHERE lower(email)=lower($1)', [victim.email]);
+    assert.equal((await loginFrom('192.0.2.44', 'bad-password-x')).status, 401);
+    assert.equal((await loginFrom('198.51.100.9', PW)).status, 429, 'account-wide lock after 50 failures');
     await db.query('UPDATE staff SET locked_until = NULL, failed_login_count = 0 WHERE lower(email)=lower($1)', [victim.email]);
-    assert.equal((await login(victim.email, PW)).status, 200);
+    assert.equal((await loginFrom('198.51.100.9', PW)).status, 200);
   });
 
   it('rejects requests with no / garbage token', async () => {

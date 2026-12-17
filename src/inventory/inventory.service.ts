@@ -110,8 +110,13 @@ export class InventoryService {
     return (await decideFeature(this.dataSource, orgId, 'INVENTORY')).allowed;
   }
 
+  /**
+   * With an EntityManager (the order's own transaction) as the last argument, the caller has ALREADY checked
+   * isInventoryEntitled() before opening its transaction, and every query here runs on that one connection. Taking a second
+   * pool connection while the order transaction holds the first deadlocks the pool under load (T-074).
+   */
   async deductInventoryForOrder(...args: Parameters<InventoryService['_deductInventoryForOrder']>): ReturnType<InventoryService['_deductInventoryForOrder']> {
-    if (!(await this.isInventoryEntitled(args[0] as string))) {
+    if (!isEntityManager(args[args.length - 1]) && !(await this.isInventoryEntitled(args[0] as string))) {
       this.logger.debug(`Inventory deduction skipped for restaurant ${String(args[0])}: Inventory is not available to this organisation`);
       return;
     }
@@ -128,8 +133,9 @@ export class InventoryService {
     return result;
   }
 
+  /** Same contract as deductInventoryForOrder: with an EntityManager the caller checked entitlement before its transaction (T-074). */
   async adjustInventoryForOrderEdit(...args: Parameters<InventoryService['_adjustInventoryForOrderEdit']>): ReturnType<InventoryService['_adjustInventoryForOrderEdit']> {
-    if (!(await this.isInventoryEntitled(args[0] as string))) {
+    if (!isEntityManager(args[args.length - 1]) && !(await this.isInventoryEntitled(args[0] as string))) {
       this.logger.debug(`Inventory adjustment for an order edit skipped for restaurant ${String(args[0])}: Inventory is not available`);
       return;
     }
@@ -848,7 +854,10 @@ export class InventoryService {
     orderItems: Array<{ menuItemId: string; quantity: number; name?: string }>,
     outerManager?: EntityManager,
   ): Promise<void> {
-    const restaurant = await this.restaurantRepo.findOne({ where: { id: restaurantId } });
+    // On the caller's connection when inside its transaction (T-074)
+    const restaurant = outerManager
+      ? await outerManager.getRepository(Restaurant).findOne({ where: { id: restaurantId } })
+      : await this.restaurantRepo.findOne({ where: { id: restaurantId } });
     if (!restaurant || !restaurant.autoDeductInventory) {
       this.logger.debug(`Auto inventory deduction skipped for restaurant ${restaurantId}`);
       return;
@@ -856,7 +865,7 @@ export class InventoryService {
 
     // 1. Collect all menu item IDs and load active recipes
     const menuItemIds = [...new Set(orderItems.map((i) => i.menuItemId))];
-    const recipes = await this.recipeRepo.find({
+    const recipes = await (outerManager ? outerManager.getRepository(Recipe) : this.recipeRepo).find({
       where: {
         restaurantId,
         isActive: true,
@@ -1083,7 +1092,10 @@ export class InventoryService {
     actor?: any,
     outerManager?: EntityManager,
   ): Promise<void> {
-    const restaurant = await this.restaurantRepo.findOne({ where: { id: restaurantId } });
+    // On the caller's connection when inside its transaction (T-074)
+    const restaurant = outerManager
+      ? await outerManager.getRepository(Restaurant).findOne({ where: { id: restaurantId } })
+      : await this.restaurantRepo.findOne({ where: { id: restaurantId } });
     if (!restaurant || !restaurant.autoDeductInventory) {
       return;
     }
@@ -1114,7 +1126,7 @@ export class InventoryService {
     }
 
     // Load active recipes for changed items
-    const recipes = await this.recipeRepo.find({
+    const recipes = await (outerManager ? outerManager.getRepository(Recipe) : this.recipeRepo).find({
       where: { restaurantId, isActive: true },
       relations: {
         ingredients: { ingredient: true },

@@ -9,6 +9,7 @@ import { AuditActor, PlatformAuditService } from './audit.service.js';
 import { MERCHANT_STAFF_SQL } from './restaurants-admin.service.js';
 import { ALL_PERMISSIONS, PERMISSION_CATALOG, PLATFORM_ROLES, resolvePlatformPermissions } from './permissions.js';
 import { BCRYPT_COST } from '../common/security/passwords.js';
+import { clearLoginDeviceLocks, deviceLockedAccounts, withDeviceLock } from '../auth/login-device-locks.js';
 
 const tempPassword = () => `${randomBytes(9).toString('base64url')}#7a`;
 
@@ -26,14 +27,17 @@ export class UsersAdminService {
     if (q.q) add('(ms.name ILIKE ? OR ms.email ILIKE ? OR ms.phone ILIKE ? OR o.name ILIKE ?)', `%${q.q}%`);
     if (q.role) add('ms.role = ?', q.role);
     if (q.organizationId) add('ms.org_id = ?', q.organizationId);
-    if (q.status === 'ACTIVE') c.push('ms.is_active = true AND (ms.locked_until IS NULL OR ms.locked_until < now())');
+    // A lock is either account-wide (in the database) or on one device (in memory, T-021); both count as Locked (T-075)
+    const deviceLocks = deviceLockedAccounts();
+    const deviceLockedIds = [...deviceLocks.keys()];
+    if (q.status === 'ACTIVE') add('ms.is_active = true AND (ms.locked_until IS NULL OR ms.locked_until < now()) AND NOT (ms.id = ANY(?::uuid[]))', deviceLockedIds);
     if (q.status === 'INACTIVE') c.push('ms.is_active = false');
-    if (q.status === 'LOCKED') c.push('ms.locked_until > now()');
+    if (q.status === 'LOCKED') add('(ms.locked_until > now() OR ms.id = ANY(?::uuid[]))', deviceLockedIds);
     const where = c.length ? `WHERE ${c.join(' AND ')}` : '';
     const sortCol: Record<string, string> = { name: 'ms.name', role: 'ms.role', created: 'ms.created_at', login: 'ms.last_login_at', restaurant: 'o.name' };
     const order = `${sortCol[q.sort || 'created'] || 'ms.created_at'} ${q.order === 'asc' ? 'ASC' : 'DESC'} NULLS LAST, ms.id`;
     const from = `FROM ${MERCHANT_STAFF_SQL} ms LEFT JOIN organizations o ON o.id = ms.org_id LEFT JOIN restaurants r ON r.id = ms.restaurant_id ${where}`;
-    const [items, total, summary] = await Promise.all([
+    const [rawItems, total, summary] = await Promise.all([
       this.ds.query(
         `SELECT ms.id, ms.name, ms.email, ms.phone, ms.role, ms.is_active, ms.last_login_at, ms.failed_login_count, ms.locked_until, ms.created_at,
                 ms.org_id AS organization_id, o.name AS organization_name, o.status AS account_status, r.name AS outlet_name
@@ -43,10 +47,12 @@ export class UsersAdminService {
       this.ds.query(`SELECT COUNT(*)::int AS n ${from}`, p),
       this.ds.query(
         `SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE is_active)::int AS active, COUNT(*) FILTER (WHERE NOT is_active)::int AS inactive,
-                COUNT(*) FILTER (WHERE locked_until > now())::int AS locked, COUNT(*) FILTER (WHERE last_login_at > now() - interval '30 days')::int AS signed_in_30d
+                COUNT(*) FILTER (WHERE locked_until > now() OR id = ANY($1::uuid[]))::int AS locked, COUNT(*) FILTER (WHERE last_login_at > now() - interval '30 days')::int AS signed_in_30d
          FROM ${MERCHANT_STAFF_SQL} ms`,
+        [deviceLockedIds],
       ),
     ]);
+    const items = rawItems.map((u: any) => withDeviceLock(u, deviceLocks));
     return { items, total: total[0].n, page, limit, summary: summary[0] };
   }
 
@@ -58,6 +64,7 @@ export class UsersAdminService {
       [id],
     );
     if (!u) throw new NotFoundException('User not found');
+    Object.assign(u, withDeviceLock(u, deviceLockedAccounts()));
     const [logins, merchantActivity, restaurants] = await Promise.all([
       this.ds.query('SELECT created_at, success, reason, ip, user_agent FROM login_events WHERE staff_id = $1 ORDER BY created_at DESC LIMIT 25', [id]),
       this.ds.query('SELECT action, entity_type, reason, created_at FROM audit_logs WHERE staff_id = $1 ORDER BY created_at DESC LIMIT 20', [id]),
@@ -90,7 +97,8 @@ export class UsersAdminService {
   async unlock(id: string, actor: AuditActor) {
     const u = await this.target(id);
     await this.ds.query('UPDATE staff SET failed_login_count = 0, locked_until = NULL WHERE id = $1', [id]);
-    await this.audit.record(actor, { action: 'USER_UNLOCKED', category: 'USER', entityType: 'user', entityId: id, entityLabel: `${u.name} <${u.email}>`, organizationId: u.organization_id, summary: `Cleared the sign-in lock on ${u.name}` });
+    const devices = clearLoginDeviceLocks(id); // and every per-device lock (T-075)
+    await this.audit.record(actor, { action: 'USER_UNLOCKED', category: 'USER', entityType: 'user', entityId: id, entityLabel: `${u.name} <${u.email}>`, organizationId: u.organization_id, summary: `Cleared the sign-in lock on ${u.name}${devices ? ` (${devices} locked device${devices === 1 ? '' : 's'})` : ''}` });
     return { unlocked: true };
   }
 

@@ -28,6 +28,7 @@ import { Restaurant } from '../restaurants/entities/restaurant.entity.js';
 import { Table } from '../tables/entities/table.entity.js';
 import { MenuCategory } from '../menu/entities/menu-category.entity.js';
 import { MenuItem } from '../menu/entities/menu-item.entity.js';
+import { clearLoginDeviceLocks, loginDeviceKey, loginDeviceLimiter } from './login-device-locks.js';
 import { AttemptLimiter } from '../common/security/attempt-limiter.js';
 import { EmailDeliveryService } from '../common/services/email-delivery.service.js';
 import { OtpService } from '../common/services/otp.service.js';
@@ -211,14 +212,9 @@ export class AuthService {
   private static get ACCOUNT_WIDE_MAX_FAILED_LOGINS() {
     return AuthService.MAX_FAILED_LOGINS * 10;
   }
-  private loginLimiterCache?: { key: string; limiter: AttemptLimiter };
+  /** Shared with Super Admin's Users list and Unlock, and with every password reset (T-075). */
   private loginLimiter(): AttemptLimiter {
-    const key = `${AuthService.MAX_FAILED_LOGINS}|${AuthService.LOCK_MINUTES}`;
-    if (this.loginLimiterCache?.key !== key) {
-      const ms = AuthService.LOCK_MINUTES * 60_000;
-      this.loginLimiterCache = { key, limiter: new AttemptLimiter(AuthService.MAX_FAILED_LOGINS, ms, ms) };
-    }
-    return this.loginLimiterCache.limiter;
+    return loginDeviceLimiter(AuthService.MAX_FAILED_LOGINS, AuthService.LOCK_MINUTES);
   }
   /** Per outlet+client limiter for kitchen PIN guessing (4-6 digit PINs are brute-forceable without it). */
   private readonly pinLimiter = new AttemptLimiter(5, 15 * 60_000, 15 * 60_000);
@@ -249,7 +245,7 @@ export class AuthService {
       await logFail('DEACTIVATED');
       throw new UnauthorizedException('This account has been deactivated. Contact your outlet owner.');
     }
-    const clientKey = `${staff.id}|${meta.ip || 'unknown'}`;
+    const clientKey = loginDeviceKey(staff.id, meta.ip);
     const clientWait = this.loginLimiter().retryAfterSeconds(clientKey);
     const accountWaitMs = staff.lockedUntil ? staff.lockedUntil.getTime() - Date.now() : 0;
     if (clientWait > 0 || accountWaitMs > 0) {
@@ -576,6 +572,7 @@ export class AuthService {
       await em.getRepository(Staff).save(staff);
       await this.auditAccount(staff, 'PASSWORD_CHANGED', 'Changed their own password; every other session was signed out', null, em);
     });
+    clearLoginDeviceLocks(staff.id); // a new password ends every device lock on the account (T-075)
     // fresh token so the caller stays signed in on this device
     const payload = {
       sub: staff.id,
@@ -1042,6 +1039,7 @@ export class AuthService {
       await em.getRepository(Staff).save(staff);
       await this.auditAccount(staff, 'PASSWORD_RESET_COMPLETED', 'Chose a new password using a reset link; every session was signed out', null, em);
     });
+    clearLoginDeviceLocks(staff.id); // a reset ends every device lock on the account (T-075)
 
     return {
       success: true,

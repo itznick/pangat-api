@@ -1,3 +1,4 @@
+import { clearLoginDeviceLocks } from '../auth/login-device-locks.js';
 import {
   Injectable,
   NotFoundException,
@@ -489,6 +490,7 @@ export class RestaurantsService {
       await em.getRepository(Staff).save(staff);
       await this.audit(restaurantId, 'STAFF', staffId, 'STAFF_PASSWORD_RESET', actor, { target: staff.email }, em, staff.organizationId);
     });
+    clearLoginDeviceLocks(staff.id); // the temporary password works from every device straight away (T-075)
     return { staffId: staff.id, email: staff.email, temporaryPassword: temp };
   }
 

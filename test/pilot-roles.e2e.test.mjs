@@ -102,7 +102,8 @@ const matrix = [
   ['delete a table', 'OM', () => ['DELETE', `/tables/${crypto.randomUUID()}`]],
 
   ['sales report', 'OM', () => ['GET', `/reports/summary?restaurantSlug=${slug}`]],
-  ['inventory list', 'OMCS', () => ['GET', `/inventory/ingredients?restaurantId=${outletId}`]],
+  // Stewards no longer see stock levels or costs (T-046); chefs see quantities without cost
+  ['inventory list', 'OMC', () => ['GET', `/inventory/ingredients?restaurantId=${outletId}`]],
   ['add an ingredient', 'OM', () => ['POST', '/inventory/ingredients', { restaurantId: outletId, name: `Ing ${++seq}`, unit: 'KG', openingStock: 1, minimumStock: 0, costPerUnit: 1 }]],
 
   ['list staff', 'OM', () => ['GET', `/restaurants/${outletId}/staff`]],

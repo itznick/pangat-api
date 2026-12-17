@@ -3,8 +3,9 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import {
-  IsEnum,
+  IsIn,
   IsNotEmpty,
+  MaxLength,
   IsNumber,
   IsOptional,
   IsString,
@@ -22,9 +23,11 @@ export class AdjustStockDto {
 
   @IsString()
   @IsNotEmpty({ message: 'A mandatory reason is required for any manual stock adjustment' })
+  @MaxLength(300)
   reason: string;
 
+  /** A manual change is a manual adjustment or wastage; order, delivery and opening movements are written by the system only (T-062). */
   @IsOptional()
-  @IsEnum(StockMovementType)
+  @IsIn([StockMovementType.MANUAL_ADJUSTMENT, StockMovementType.WASTAGE], { message: 'A manual change is either a manual adjustment or wastage' })
   type?: StockMovementType;
 }

@@ -1,3 +1,4 @@
+import { IsNotDisposableEmail } from '../../common/security/disposable-email.js';
 // ─────────────────────────────────────────────────────────────────────────────
 // src/restaurants/dto/create-staff.dto.ts
 // ─────────────────────────────────────────────────────────────────────────────
@@ -30,6 +31,7 @@ export class CreateStaffDto {
   name: string;
 
   @IsEmail()
+  @IsNotDisposableEmail()
   email: string;
 
   @IsString()

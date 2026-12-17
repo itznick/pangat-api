@@ -14,6 +14,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, Repository } from 'typeorm';
+import { createHash } from 'node:crypto';
 import { InsufficientStockException } from './insufficient-stock.exception.js';
 import { Ingredient } from './entities/ingredient.entity.js';
 import { StockMovement } from './entities/stock-movement.entity.js';
@@ -30,6 +31,13 @@ import { StockMovementQueryDto } from './dto/stock-movement-query.dto.js';
 import { CreateRecipeDto } from './dto/create-recipe.dto.js';
 import { AuditAction, StockMovementType, UnitOfMeasure } from '../common/enums/index.js';
 import { decideFeature, getOrgAccess } from '../subscriptions/subscription-access.js';
+
+/** (old qty x old cost + new qty x new cost) / total qty, to the paisa (the column keeps 2 decimals). With nothing on hand (or no old cost) the new price stands. */
+export function weightedAverageCost(onHandQty: number, onHandCost: number, receivedQty: number, receivedCost: number): number {
+  if (!(onHandQty > 0) || !(onHandCost > 0)) return receivedCost;
+  if (!(receivedQty > 0)) return onHandCost;
+  return Math.round(((onHandQty * onHandCost + receivedQty * receivedCost) / (onHandQty + receivedQty)) * 100) / 100;
+}
 
 /** Duck-typed so test doubles of the manager count too. */
 function isEntityManager(v: unknown): v is EntityManager {
@@ -350,11 +358,23 @@ export class InventoryService {
     actor?: any,
     idempotencyKey?: string,
   ): Promise<{ ingredient: Ingredient; movement: StockMovement }> {
-    const cleanKey = (idempotencyKey || `adj-${id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`).trim();
+    // Only manual kinds may be written from here (T-062): order, delivery and opening movements are the system's
+    const type = dto.type ?? (Number(dto.quantityDelta) < 0 ? StockMovementType.WASTAGE : StockMovementType.MANUAL_ADJUSTMENT);
+    if (type !== StockMovementType.MANUAL_ADJUSTMENT && type !== StockMovementType.WASTAGE) {
+      throw new BadRequestException('A manual change is either a manual adjustment or wastage.');
+    }
+    if (type === StockMovementType.WASTAGE && Number(dto.quantityDelta) > 0) {
+      throw new BadRequestException('Wastage reduces stock: enter it as a negative amount.');
+    }
+
+    // The client's key is scoped to this outlet and ingredient, so the same key used elsewhere is never "replayed" here (T-062)
+    const cleanKey = idempotencyKey && idempotencyKey.trim()
+      ? `adj-${createHash('sha256').update(`${restaurantId}|${id}|${idempotencyKey.trim()}`).digest('hex').slice(0, 48)}`
+      : `adj-${id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
     // Check idempotency first
     const existingMovement = await this.stockMovementRepo.findOne({
-      where: { idempotencyKey: cleanKey },
+      where: { idempotencyKey: cleanKey, restaurantId, ingredientId: id },
       relations: { ingredient: true },
     });
     if (existingMovement) {
@@ -396,7 +416,7 @@ export class InventoryService {
       const movement = queryRunner.manager.create(StockMovement, {
         restaurantId,
         ingredientId: id,
-        type: dto.type || (delta < 0 ? StockMovementType.WASTAGE : StockMovementType.MANUAL_ADJUSTMENT),
+        type,
         quantity: delta,
         balanceAfter,
         reason: dto.reason.trim(),
@@ -488,11 +508,14 @@ export class InventoryService {
         }
 
         const qty = Number(item.quantity);
+        const onHand = Math.max(0, Number(ingredient.currentStock) || 0);
         const newBalance = Math.round((Number(ingredient.currentStock) + qty) * 1000) / 1000;
         ingredient.currentStock = newBalance;
 
+        // Weighted average cost (T-045): stock on hand keeps its old cost, the delivery brings its own, so food cost no longer
+        // jumps to the latest invoice price with every delivery.
         if (item.costPerUnit !== undefined && Number(item.costPerUnit) > 0) {
-          ingredient.costPerUnit = Number(item.costPerUnit);
+          ingredient.costPerUnit = weightedAverageCost(onHand, Number(ingredient.costPerUnit) || 0, qty, Number(item.costPerUnit));
         }
 
         const savedIng = await queryRunner.manager.save(Ingredient, ingredient);
@@ -755,6 +778,30 @@ export class InventoryService {
     } finally {
       await queryRunner.release();
     }
+  }
+
+  /**
+   * Detach the recipe from a dish (T-064): the dish stops deducting stock. The recipe is kept (inactive) so past stock movements
+   * still point at the version they used; attaching a recipe again starts the next version.
+   */
+  async removeRecipe(restaurantId: string, menuItemId: string, actor?: any): Promise<{ removed: true; menuItemId: string }> {
+    const recipe = await this.recipeRepo.findOne({ where: { restaurantId, menuItemId, isActive: true }, relations: { menuItem: true } });
+    if (!recipe) throw new NotFoundException('This dish has no recipe to remove.');
+    recipe.isActive = false;
+    await this.recipeRepo.save(recipe);
+    await this.auditService.record({
+      restaurantId,
+      entityType: 'Recipe',
+      entityId: recipe.id,
+      action: AuditAction.RECIPE_REMOVED,
+      staffId: actor?.id,
+      staffName: actor?.name,
+      staffRole: actor?.role,
+      reason: `Recipe for '${recipe.menuItem?.name ?? menuItemId}' (v${recipe.version}) removed`,
+      metadata: { menuItemId, version: recipe.version },
+    });
+    await this.syncDishAvailability(restaurantId).catch(() => undefined);
+    return { removed: true, menuItemId };
   }
 
   /**

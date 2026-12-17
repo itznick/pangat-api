@@ -203,6 +203,23 @@ export class AuthService {
   private static get LOCK_MINUTES() {
     return Number(getSetting<number>('security.lockoutMinutes') ?? 15);
   }
+  /**
+   * Wrong-password lockout is counted per account AND per client address (T-021): someone who only knows an owner's email can
+   * lock out their own device, not the owner's. A much higher account-wide limit (stored on the account) still stops a guessing
+   * attack spread over many addresses.
+   */
+  private static get ACCOUNT_WIDE_MAX_FAILED_LOGINS() {
+    return AuthService.MAX_FAILED_LOGINS * 10;
+  }
+  private loginLimiterCache?: { key: string; limiter: AttemptLimiter };
+  private loginLimiter(): AttemptLimiter {
+    const key = `${AuthService.MAX_FAILED_LOGINS}|${AuthService.LOCK_MINUTES}`;
+    if (this.loginLimiterCache?.key !== key) {
+      const ms = AuthService.LOCK_MINUTES * 60_000;
+      this.loginLimiterCache = { key, limiter: new AttemptLimiter(AuthService.MAX_FAILED_LOGINS, ms, ms) };
+    }
+    return this.loginLimiterCache.limiter;
+  }
   /** Per outlet+client limiter for kitchen PIN guessing (4-6 digit PINs are brute-forceable without it). */
   private readonly pinLimiter = new AttemptLimiter(5, 15 * 60_000, 15 * 60_000);
   private readonly pinOutletLimiter = new AttemptLimiter(40, 15 * 60_000, 15 * 60_000);
@@ -232,9 +249,12 @@ export class AuthService {
       await logFail('DEACTIVATED');
       throw new UnauthorizedException('This account has been deactivated. Contact your outlet owner.');
     }
-    if (staff.lockedUntil && staff.lockedUntil.getTime() > Date.now()) {
-      await logFail('LOCKED');
-      const mins = Math.ceil((staff.lockedUntil.getTime() - Date.now()) / 60_000);
+    const clientKey = `${staff.id}|${meta.ip || 'unknown'}`;
+    const clientWait = this.loginLimiter().retryAfterSeconds(clientKey);
+    const accountWaitMs = staff.lockedUntil ? staff.lockedUntil.getTime() - Date.now() : 0;
+    if (clientWait > 0 || accountWaitMs > 0) {
+      await logFail(accountWaitMs > 0 ? 'LOCKED' : 'LOCKED_CLIENT');
+      const mins = Math.max(1, Math.ceil(Math.max(clientWait * 1000, accountWaitMs) / 60_000));
       throw new HttpException(
         `Too many failed attempts. Try again in ${mins} minute${mins === 1 ? '' : 's'} or reset your password.`,
         HttpStatus.TOO_MANY_REQUESTS,
@@ -243,14 +263,16 @@ export class AuthService {
     const isMatch = await bcrypt.compare(password, staff.passwordHash);
     if (!isMatch) {
       await logFail('WRONG_PASSWORD');
+      this.loginLimiter().fail(clientKey);
       const failed = (staff.failedLoginCount || 0) + 1;
-      const lock = failed >= AuthService.MAX_FAILED_LOGINS;
+      const lock = failed >= AuthService.ACCOUNT_WIDE_MAX_FAILED_LOGINS;
       await this.staffRepo.update(staff.id, {
         failedLoginCount: lock ? 0 : failed,
         lockedUntil: lock ? new Date(Date.now() + AuthService.LOCK_MINUTES * 60_000) : null,
       });
       throw new UnauthorizedException('Invalid email or password');
     }
+    this.loginLimiter().succeed(clientKey);
     // Platform controls: a suspended restaurant or maintenance mode stops restaurant users here; platform admins are exempt
     if (!staffIsAdmin) {
       if (isMaintenanceActive()) {

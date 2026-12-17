@@ -10,15 +10,15 @@ import { HttpExceptionFilter } from './common/filters/http-exception.filter.js';
 import { buildCorsPolicy } from './common/security/cors.js';
 import { publicMenuCache } from './common/cache/ttl-cache.js';
 import { NoNullBytesGuard } from './common/guards/no-null-bytes.guard.js';
+import { trustProxySetting } from './common/trust-proxy.js';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, { rawBody: true });
   const configService = app.get(ConfigService);
 
   // Behind a load balancer the real client is the address the balancer saw, never a value the client typed.
-  // TRUST_PROXY_HOPS = how many proxies sit in front of the API (Render: 1). req.ip, rate limiting and audit evidence all rely on it.
-  const hops = Number.parseInt(process.env.TRUST_PROXY_HOPS ?? '1', 10);
-  (app.getHttpAdapter().getInstance() as any).set('trust proxy', Number.isInteger(hops) && hops >= 0 ? hops : 1);
+  // req.ip, rate limiting and audit evidence all rely on this; see trust-proxy.ts for why private hops are trusted by default.
+  (app.getHttpAdapter().getInstance() as any).set('trust proxy', trustProxySetting(process.env.TRUST_PROXY_HOPS));
   app.use(requestContextMiddleware);
 
   // Security: Helmet headers configured for cross-origin APIs & web sockets

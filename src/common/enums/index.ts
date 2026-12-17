@@ -78,6 +78,7 @@ export enum AuditAction {
   INGREDIENT_UPDATED     = 'INGREDIENT_UPDATED',
   RECIPE_CREATED         = 'RECIPE_CREATED',
   RECIPE_UPDATED         = 'RECIPE_UPDATED',
+  RECIPE_REMOVED         = 'RECIPE_REMOVED',
 }
 
 export enum UnitOfMeasure {

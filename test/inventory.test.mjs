@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { InventoryService } from '../dist/inventory/inventory.service.js';
@@ -382,7 +383,8 @@ describe('InventoryService — Ingredient & Stock Management', () => {
             quantity: 100,
             balanceAfter: 600,
             type: StockMovementType.MANUAL_ADJUSTMENT,
-            idempotencyKey: 'idem-adj-123',
+            // the service stores the client's key scoped to the outlet and ingredient
+            idempotencyKey: 'adj-' + createHash('sha256').update('rest-uuid-1|ing-1|idem-adj-123').digest('hex').slice(0, 48),
             ingredient: { id: 'ing-1', name: 'Cream', currentStock: 600 },
           },
         ],
@@ -441,9 +443,9 @@ describe('InventoryService — Ingredient & Stock Management', () => {
       const oil = ingredients.find((i) => i.id === 'ing-2');
 
       assert.strictEqual(Number(rice.currentStock), 35);
-      assert.strictEqual(Number(rice.costPerUnit), 48); // Updates latest cost per unit
+      assert.strictEqual(Number(rice.costPerUnit), 48.57); // weighted average: (10 x 50 + 25 x 48) / 35 (T-045)
       assert.strictEqual(Number(oil.currentStock), 20);
-      assert.strictEqual(Number(oil.costPerUnit), 115);
+      assert.strictEqual(Number(oil.costPerUnit), 116.25); // (5 x 120 + 15 x 115) / 20
     });
   });
 

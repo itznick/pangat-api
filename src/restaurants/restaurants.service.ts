@@ -342,15 +342,19 @@ export class RestaurantsService {
       branchArea: r.branchArea,
       phone: r.phone,
       isActive: r.isActive,
-      // the UPI ID reaches an anonymous caller only while UPI is on for the outlet AND the owner has confirmed it
-      upiVpa: upiOffered(r) ? r.upiVpa : '',
+      // No UPI ID for anonymous callers (T-018): it is often the owner's mobile number. A guest gets it with their order.
+      upiOffered: upiOffered(r),
       gstin: r.gstin,
       fssaiLicense: r.fssaiLicense,
       hsnSac: r.hsnSac,
       gstPercentage: r.gstPercentage,
       serviceChargePercentage: r.serviceChargePercentage ?? 0,
       isVegOnly: r.isVegOnly,
-      operations: r.operations,
+      // guest-facing rules only; staff rules such as who may settle a bill stay internal (T-018)
+      operations: (() => {
+        const o = resolveOperations(r.operations);
+        return { acceptingOrders: o.acceptingOrders, pausedMessage: o.pausedMessage, enforceHours: o.enforceHours, hours: o.hours, orderTypes: o.orderTypes, avgPrepMinutes: o.avgPrepMinutes, delivery: o.delivery };
+      })(),
       tables: (r.tables || []).map((t) => ({ id: t.id, tableNumber: t.tableNumber, status: t.status })),
     };
   }
@@ -426,7 +430,7 @@ export class RestaurantsService {
     const saved = await this.staffRepo.manager.transaction(async (em) => {
       // A seat is checked under the outlet's row lock in the same transaction as the insert, so concurrent requests
       // cannot both take the last seat. System accounts (kitchen station) never count; see subscriptions/capacity.ts.
-      if (restaurant.organizationId) await reserveStaffSeat(em, restaurant.id, capacity, 1, override, 'staff');
+      await reserveStaffSeat(em, restaurant.id, capacity, 1, override, 'staff'); // an outlet without a plan is refused inside (T-041)
       const persisted = await em.getRepository(Staff).save(staff);
       await this.audit(restaurant.id, 'STAFF', persisted.id, 'STAFF_CREATED', actor, { role: persisted.role, email: persisted.email, name: persisted.name }, em, restaurant.organizationId);
       return persisted;
@@ -462,7 +466,7 @@ export class RestaurantsService {
     const outletForSeat = reactivating ? await this.ownedOutlet(restaurantId) : null;
     const capacity = outletForSeat ? await loadCapacityContext(this.staffRepo.manager.connection, outletForSeat.organizationId) : null;
     const saved = await this.staffRepo.manager.transaction(async (em) => {
-      if (reactivating && outletForSeat?.organizationId) await reserveStaffSeat(em, restaurantId, capacity, 1, null, 'staff-reactivation');
+      if (reactivating && outletForSeat) await reserveStaffSeat(em, restaurantId, capacity, 1, null, 'staff-reactivation');
       const persisted = await em.getRepository(Staff).save(staff);
       const after = { name: persisted.name, phone: persisted.phone, role: persisted.role, isActive: persisted.isActive };
       await this.audit(restaurantId, 'STAFF', staffId, roleChanged ? 'STAFF_ROLE_CHANGED' : deactivated ? 'STAFF_DEACTIVATED' : 'STAFF_UPDATED', actor, { target: persisted.email, before, after }, em, persisted.organizationId);

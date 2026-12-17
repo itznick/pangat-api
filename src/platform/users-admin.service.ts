@@ -1,3 +1,4 @@
+import { assertNotDisposableEmail } from '../common/security/disposable-email.js';
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import * as bcrypt from 'bcrypt';
@@ -131,6 +132,7 @@ export class UsersAdminService {
   async createAdmin(dto: { name: string; email: string; role: string; permissions?: string[]; password?: string }, actor: AuditActor) {
     if (!PLATFORM_ROLES[dto.role]) throw new BadRequestException('Unknown platform role');
     const email = dto.email.trim().toLowerCase();
+    assertNotDisposableEmail(email); // T-035: an admin mailbox must be private
     if ((await this.ds.query('SELECT 1 FROM staff WHERE lower(email) = $1', [email]))[0]) throw new BadRequestException('A user with this email already exists');
     const pw = dto.password?.trim() || tempPassword();
     assertPasswordAllowed(pw, { email, name: dto.name });

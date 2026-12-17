@@ -152,3 +152,53 @@ describe('Sold-out message for guests (T-042)', () => {
     assert.doesNotMatch(e.guestMessage(), /KG|Available|Required/);
   });
 });
+
+// ── T-032: the visitor's address, not Render's internal proxy ──────────────────────────────────────────────────────────
+import express from 'express';
+import { trustProxySetting } from '../dist/common/trust-proxy.js';
+
+describe('Client IP behind several private proxies (T-032)', () => {
+  const ipFor = async (setting, xff, socketIp = '10.28.62.37') => {
+    // Express's own req.ip logic, fed a request as Render delivers it (socket = the last internal proxy)
+    const app = express();
+    app.set('trust proxy', setting);
+    const req = Object.assign(Object.create(app.request), { headers: { 'x-forwarded-for': xff }, socket: { remoteAddress: socketIp }, connection: { remoteAddress: socketIp } });
+    req.app = app;
+    return req.ip;
+  };
+
+  it('defaults to trusting private hops only and finds the public visitor address', async () => {
+    assert.equal(trustProxySetting(undefined), 'loopback, linklocal, uniquelocal');
+    assert.equal(await ipFor(trustProxySetting(undefined), '49.36.10.20, 10.0.4.7, 10.12.0.3'), '49.36.10.20');
+  });
+
+  it('does not believe an address a client typed in front of its real one', async () => {
+    assert.equal(await ipFor(trustProxySetting(undefined), '1.2.3.4, 49.36.10.20, 10.0.4.7'), '49.36.10.20');
+  });
+
+  it('still honours an explicit hop count', () => {
+    assert.equal(trustProxySetting('2'), 2);
+  });
+});
+
+// ── T-035, T-045 ───────────────────────────────────────────────────────────────────────────────────────────────────────
+import { isDisposableEmail } from '../dist/common/security/disposable-email.js';
+import { weightedAverageCost } from '../dist/inventory/inventory.service.js';
+
+describe('Throwaway mailboxes are refused for new accounts (T-035)', () => {
+  it('spots public inboxes, including subdomains, and leaves real ones alone', () => {
+    assert.equal(isDisposableEmail('owner@yopmail.com'), true);
+    assert.equal(isDisposableEmail('Owner@Mailinator.com'), true);
+    assert.equal(isDisposableEmail('x@inbox.guerrillamail.com'), true);
+    assert.equal(isDisposableEmail('nikhil@gmail.com'), false);
+    assert.equal(isDisposableEmail('hello@pangat.in'), false);
+  });
+});
+
+describe('Weighted average ingredient cost (T-045)', () => {
+  it('blends old stock and the delivery, and uses the new price when nothing is on hand', () => {
+    assert.equal(weightedAverageCost(10, 50, 25, 48), 48.57);
+    assert.equal(weightedAverageCost(0, 50, 25, 48), 48);
+    assert.equal(weightedAverageCost(4, 0, 6, 30), 30);
+  });
+});

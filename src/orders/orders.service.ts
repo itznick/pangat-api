@@ -119,7 +119,7 @@ export class OrdersService {
     });
   }
 
-  async create(dto: CreateOrderDto, idempotencyKey: string): Promise<Order> {
+  async create(dto: CreateOrderDto, idempotencyKey: string, staffUser?: { role?: string; restaurantId?: string | null; organizationId?: string | null } | null): Promise<Order> {
     const requestHash = OrdersService.requestHashOf(dto);
     // Retried request (flaky network, double tap): hand back the order that was already created
     const already = await this.orderRepo.findOne({ where: { idempotencyKey }, relations: { items: true } });
@@ -139,8 +139,15 @@ export class OrdersService {
 
     // Flood protection (see limiter definitions above)
     const tooBusy = () => new HttpException('This outlet is receiving a very high number of orders right now. Please ask a staff member to take your order.', HttpStatus.TOO_MANY_REQUESTS);
-    if (!outletOrderLimiter.allow(restaurant.id)) throw tooBusy();
-    if (dto.tableNumber && !tableOrderLimiter.allow(`${restaurant.id}:${String(dto.tableNumber).trim().toUpperCase()}`)) throw tooBusy();
+    // Staff of this outlet (a walk-in taken at the counter) are not guests, so the guest flood limits do not apply to them (T-094)
+    const outletStaff = Boolean(staffUser && staffUser.role && staffUser.role !== StaffRole.CHEF && (
+      (staffUser.restaurantId && staffUser.restaurantId === restaurant.id) ||
+      (!staffUser.restaurantId && staffUser.organizationId && staffUser.organizationId === restaurant.organizationId)
+    ));
+    if (!outletStaff) {
+      if (!outletOrderLimiter.allow(restaurant.id)) throw tooBusy();
+      if (dto.tableNumber && !tableOrderLimiter.allow(`${restaurant.id}:${String(dto.tableNumber).trim().toUpperCase()}`)) throw tooBusy();
+    }
 
     // Platform-wide switch (incident response) and per-restaurant feature access
     if (getSetting<boolean>('general.publicOrderingEnabled') === false) {
@@ -263,7 +270,8 @@ export class OrdersService {
     if (hasPersonalData && dto.consentAccepted !== true) {
       throw new BadRequestException('Please accept the Privacy Notice to continue. We use your name and phone only to prepare and deliver your order.');
     }
-    if (orderType === OrderType.TAKEAWAY && (!dto.customerName || !dto.customerName.trim())) {
+    // A parcel taken at the counter by staff needs no guest name: the counter hands it over in person (T-094)
+    if (orderType === OrderType.TAKEAWAY && !outletStaff && (!dto.customerName || !dto.customerName.trim())) {
       throw new BadRequestException('Customer name is required for takeaway / parcel pickup');
     }
 
@@ -438,6 +446,10 @@ export class OrdersService {
       }
       const totalQty = (requestedQty.get(menuItem.id) || 0) + quantity;
       requestedQty.set(menuItem.id, totalQty);
+      // The 99 limit is per dish, not per line: two lines of 99 of the same dish are one order of 198 (T-079)
+      if (totalQty > 99) {
+        throw new BadRequestException(`At most 99 of '${menuItem.name}' can be ordered at once`);
+      }
       if (menuItem.isAvailable === false && totalQty > (allowUnavailable.get(menuItem.id) || 0)) {
         throw new BadRequestException(`Item '${menuItem.name}' is currently unavailable (out of stock)`);
       }
@@ -498,6 +510,11 @@ export class OrdersService {
       if (s === 'ARCHIVED') {
         query.andWhere('order.orderStatus IN (:...archivedStatuses)', {
           archivedStatuses: [OrderStatus.COMPLETED, OrderStatus.CANCELLED],
+        });
+      } else if (s === 'OPEN') {
+        // Everything still being worked on, however old: the dashboard's table map needs every open order (T-087)
+        query.andWhere('order.orderStatus NOT IN (:...closedStatuses)', {
+          closedStatuses: [OrderStatus.COMPLETED, OrderStatus.CANCELLED],
         });
       } else if (Object.values(OrderStatus).includes(s as OrderStatus)) {
         query.andWhere('order.orderStatus = :status', { status: s });

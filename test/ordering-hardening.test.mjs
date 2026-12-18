@@ -248,3 +248,25 @@ describe('T-075: per-device sign-in locks can be seen and cleared', async () => 
     assert.equal(locks.clearLoginDeviceLocks('staff-b'), 1);
   });
 });
+
+describe('T-082: menu item input is checked before it is saved', async () => {
+  const { plainToInstance } = await import('class-transformer');
+  const { validate } = await import('class-validator');
+  const { CreateItemDto } = await import('../dist/menu/dto/create-item.dto.js');
+  const errorsFor = async (body) => (await validate(plainToInstance(CreateItemDto, body), { whitelist: true, forbidNonWhitelisted: true })).length;
+  const ok = { name: 'Burger', price: 149.5, categoryId: 'c1' };
+
+  it('accepts a normal dish with add-ons, including ids sent back by the editor', async () => {
+    assert.equal(await errorsFor({ ...ok, modifiers: [{ id: 'g1', menuItemId: 'm1', name: 'Size', type: 'SINGLE', isRequired: true, options: [{ name: 'Large', price: 40.5 }] }] }), 0);
+  });
+  it('refuses a zero, huge or 3-decimal price', async () => {
+    assert.ok(await errorsFor({ ...ok, price: 0 }));
+    assert.ok(await errorsFor({ ...ok, price: 1e12 }));
+    assert.ok(await errorsFor({ ...ok, price: 9.999 }));
+  });
+  it('refuses an unknown add-on type, options that are not a list, and a negative add-on price', async () => {
+    assert.ok(await errorsFor({ ...ok, modifiers: [{ name: 'Size', type: 'WHATEVER', options: [] }] }));
+    assert.ok(await errorsFor({ ...ok, modifiers: [{ name: 'Size', type: 'SINGLE', options: 'big' }] }));
+    assert.ok(await errorsFor({ ...ok, modifiers: [{ name: 'Size', type: 'SINGLE', options: [{ name: 'Egg', price: -40 }] }] }));
+  });
+});

@@ -97,8 +97,9 @@ export class CreateOrderDto {
   @MaxLength(20)
   tableNumber?: string;
 
-  /** customerName for takeaway pickup or delivery */
-  @ValidateIf((o) => o.orderType === OrderType.TAKEAWAY || o.orderType === OrderType.DELIVERY || given(o.customerName))
+  /** customerName for takeaway pickup or delivery. A guest's takeaway needs one too, checked in the service, because a parcel
+   *  taken at the counter by staff does not (T-094). */
+  @ValidateIf((o) => o.orderType === OrderType.DELIVERY || given(o.customerName))
   @IsString()
   @IsNotEmpty()
   @MaxLength(100)

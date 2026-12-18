@@ -1,4 +1,51 @@
-import { IsBoolean, IsNumber, IsOptional, IsString, Min } from 'class-validator';
+import { Type } from 'class-transformer';
+import { ModifierType } from '../../common/enums/index.js';
+import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsNotEmpty, IsNumber, IsOptional, IsString, Max, MaxLength, Min, ValidateNested } from 'class-validator';
+
+/** Highest menu or add-on price the API accepts, in rupees (T-082) */
+export const MAX_MENU_PRICE = 100000;
+
+export class ModifierOptionDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  name: string;
+
+  @IsNumber({ maxDecimalPlaces: 2 }, { message: 'An add-on price must be a number in rupees, with at most 2 decimals' })
+  @Min(0, { message: 'An add-on price cannot be negative' })
+  @Max(MAX_MENU_PRICE, { message: `An add-on price cannot be more than ₹${MAX_MENU_PRICE}` })
+  price: number;
+}
+
+export class ModifierGroupDto {
+  /** Sent back by the dish editor when it re-saves existing groups; ignored (groups are replaced as a whole) */
+  @IsOptional()
+  @IsString()
+  id?: string;
+
+  @IsOptional()
+  @IsString()
+  menuItemId?: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  name: string;
+
+  @IsOptional()
+  @IsIn(Object.values(ModifierType), { message: 'An add-on group type must be SINGLE (choose one) or MULTIPLE (choose any)' })
+  type?: ModifierType;
+
+  @IsOptional()
+  @IsBoolean()
+  isRequired?: boolean;
+
+  @IsArray({ message: 'Add-on options must be a list' })
+  @ArrayMaxSize(50)
+  @ValidateNested({ each: true })
+  @Type(() => ModifierOptionDto)
+  options: ModifierOptionDto[];
+}
 
 export class CreateItemDto {
   @IsString()
@@ -8,8 +55,9 @@ export class CreateItemDto {
   @IsString()
   description?: string;
 
-  @IsNumber()
-  @Min(0)
+  @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Price must be a number in rupees, with at most 2 decimals' })
+  @Min(0.01, { message: 'Price must be at least ₹0.01' })
+  @Max(MAX_MENU_PRICE, { message: `Price cannot be more than ₹${MAX_MENU_PRICE}` })
   price: number;
 
   @IsString()
@@ -32,7 +80,11 @@ export class CreateItemDto {
   restaurantId?: string;
 
   @IsOptional()
-  modifiers?: any[];
+  @IsArray({ message: 'Add-ons must be a list of groups' })
+  @ArrayMaxSize(20)
+  @ValidateNested({ each: true })
+  @Type(() => ModifierGroupDto)
+  modifiers?: ModifierGroupDto[];
 }
 
 export class UpdateItemDto {
@@ -45,8 +97,9 @@ export class UpdateItemDto {
   description?: string;
 
   @IsOptional()
-  @IsNumber()
-  @Min(0)
+  @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Price must be a number in rupees, with at most 2 decimals' })
+  @Min(0.01, { message: 'Price must be at least ₹0.01' })
+  @Max(MAX_MENU_PRICE, { message: `Price cannot be more than ₹${MAX_MENU_PRICE}` })
   price?: number;
 
   @IsOptional()
@@ -66,7 +119,11 @@ export class UpdateItemDto {
   isAvailable?: boolean;
 
   @IsOptional()
-  modifiers?: any[];
+  @IsArray({ message: 'Add-ons must be a list of groups' })
+  @ArrayMaxSize(20)
+  @ValidateNested({ each: true })
+  @Type(() => ModifierGroupDto)
+  modifiers?: ModifierGroupDto[];
 }
 
 export class ImportMenuDto {

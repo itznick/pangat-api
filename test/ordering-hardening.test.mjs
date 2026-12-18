@@ -126,9 +126,12 @@ describe('verifyModifiers (T-005)', () => {
 
 describe('Money is computed in paise', () => {
   it('has no float drift and rounds GST and service charge once each', () => {
-    // 3 x Rs 33.33 at 5% GST and 10% service: 99.99 + 5.00 + 10.00
+    // 3 x Rs 33.33 at 5% GST and 10% service: GST is on food + service (99.99 + 10.00 = 109.99), 5% = 5.4995 -> 5.50 (T-097)
     const t = computeTotals(3 * toPaise(33.33, 'x'), 5, 10, 0);
-    assert.deepEqual(t, { subtotal: 99.99, gstAmount: 5, serviceChargeAmount: 10, deliveryFee: 0, totalAmount: 114.99 });
+    assert.deepEqual(t, { subtotal: 99.99, gstAmount: 5.5, serviceChargeAmount: 10, deliveryFee: 0, totalAmount: 115.49 });
+    // An order billed before the change keeps GST on the food only when edited
+    const old = computeTotals(3 * toPaise(33.33, 'x'), 5, 10, 0, false);
+    assert.deepEqual(old, { subtotal: 99.99, gstAmount: 5, serviceChargeAmount: 10, deliveryFee: 0, totalAmount: 114.99 });
     const d = computeTotals(toPaise(0.1, 'x') + toPaise(0.2, 'x'), 0, 0, 3000);
     assert.equal(d.totalAmount, 30.3);
   });
@@ -268,5 +271,13 @@ describe('T-082: menu item input is checked before it is saved', async () => {
     assert.ok(await errorsFor({ ...ok, modifiers: [{ name: 'Size', type: 'WHATEVER', options: [] }] }));
     assert.ok(await errorsFor({ ...ok, modifiers: [{ name: 'Size', type: 'SINGLE', options: 'big' }] }));
     assert.ok(await errorsFor({ ...ok, modifiers: [{ name: 'Size', type: 'SINGLE', options: [{ name: 'Egg', price: -40 }] }] }));
+  });
+});
+
+describe('T-097: GST on the service charge and the delivery fee', () => {
+  it('taxes food + service charge + delivery fee as one taxable value', () => {
+    // Rs 400 food, 10% service (40), Rs 30 delivery, 5% GST on 470 = 23.50
+    const t = computeTotals(40000, 5, 10, 3000);
+    assert.deepEqual(t, { subtotal: 400, gstAmount: 23.5, serviceChargeAmount: 40, deliveryFee: 30, totalAmount: 493.5 });
   });
 });

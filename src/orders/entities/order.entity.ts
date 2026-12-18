@@ -140,6 +140,10 @@ export class Order {
   @Column({ name: 'service_charge_percent', type: 'decimal', precision: 5, scale: 2, nullable: true, transformer: nullableDecimalTransformer })
   serviceChargePercent: number | null;
 
+  /** GST is on food + service charge + delivery fee (orders from migration 025 on). false = older bill, GST on food only (T-097). */
+  @Column({ name: 'gst_on_charges', type: 'boolean', default: false })
+  gstOnCharges: boolean;
+
   @Column({ name: 'total_amount', type: 'decimal', precision: 10, scale: 2, transformer: decimalTransformer })
   totalAmount: number;
 

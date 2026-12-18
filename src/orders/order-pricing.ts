@@ -118,10 +118,23 @@ export interface OrderTotals {
   totalAmount: number;
 }
 
-/** Bill totals from a subtotal in paise. GST and service charge are each on the food subtotal, as the printed bill shows them. */
-export function computeTotals(subtotalPaise: number, gstPercent: unknown, serviceChargePercent: unknown, deliveryFeePaise = 0): OrderTotals {
-  const gstPaise = percentOfPaise(subtotalPaise, gstPercent);
+/**
+ * Bill totals from a subtotal in paise.
+ *
+ * `gstOnCharges` (the rule for every order placed from migration 025 on): the service charge and the delivery fee the
+ * restaurant charges are part of the taxable value (CGST Act, section 15), so GST is charged on
+ * food + service charge + delivery fee. Older orders were billed with GST on the food alone and keep that rule when edited.
+ */
+export function computeTotals(
+  subtotalPaise: number,
+  gstPercent: unknown,
+  serviceChargePercent: unknown,
+  deliveryFeePaise = 0,
+  gstOnCharges = true,
+): OrderTotals {
   const servicePaise = percentOfPaise(subtotalPaise, serviceChargePercent);
+  const taxablePaise = gstOnCharges ? subtotalPaise + servicePaise + deliveryFeePaise : subtotalPaise;
+  const gstPaise = percentOfPaise(taxablePaise, gstPercent);
   return {
     subtotal: fromPaise(subtotalPaise),
     gstAmount: fromPaise(gstPaise),

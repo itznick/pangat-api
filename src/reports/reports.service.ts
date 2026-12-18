@@ -8,6 +8,8 @@ export interface ReportRange {
 }
 
 const TZ = 'Asia/Kolkata';
+/** Share of a bill kept after refunds, 0 to 1 */
+const KEPT = `GREATEST(0, LEAST(1, (o.total_amount - COALESCE(o.refund_amount, 0)) / NULLIF(o.total_amount, 0)))`;
 const MAX_DAYS = 400;
 
 /** Parse YYYY-MM-DD (the outlet's local calendar day). */
@@ -54,10 +56,13 @@ export class ReportsService {
         COUNT(*) FILTER (WHERE o.payment_status IN ('PAID','PARTIALLY_REFUNDED','REFUNDED'))::int AS paid_orders,
         COALESCE(SUM(o.total_amount) FILTER (WHERE o.payment_status IN ('PAID','PARTIALLY_REFUNDED','REFUNDED')),0)::float AS gross_sales,
         COALESCE(SUM(o.refund_amount),0)::float AS refunds,
-        COALESCE(SUM(o.subtotal) FILTER (WHERE o.payment_status IN ('PAID','PARTIALLY_REFUNDED')),0)::float AS subtotal,
-        COALESCE(SUM(o.gst_amount) FILTER (WHERE o.payment_status IN ('PAID','PARTIALLY_REFUNDED')),0)::float AS gst_collected,
-        COALESCE(SUM(o.service_charge_amount) FILTER (WHERE o.payment_status IN ('PAID','PARTIALLY_REFUNDED')),0)::float AS service_charge,
-        COALESCE(SUM(o.delivery_fee) FILTER (WHERE o.payment_status IN ('PAID','PARTIALLY_REFUNDED')),0)::float AS delivery_fees,
+        -- Net of refunds (T-086): a credit note gives back its share of the food, service charge, delivery fee and GST in
+        -- proportion to the bill, so each part is scaled by what was kept. A fully refunded bill counts as nothing.
+        COALESCE(SUM(o.subtotal * ${KEPT}) FILTER (WHERE o.payment_status IN ('PAID','PARTIALLY_REFUNDED')),0)::float AS subtotal,
+        COALESCE(SUM(o.gst_amount * ${KEPT}) FILTER (WHERE o.payment_status IN ('PAID','PARTIALLY_REFUNDED')),0)::float AS gst_collected,
+        COALESCE(SUM(o.gst_amount * (1 - ${KEPT})) FILTER (WHERE o.payment_status IN ('PAID','PARTIALLY_REFUNDED','REFUNDED')),0)::float AS gst_refunded,
+        COALESCE(SUM(o.service_charge_amount * ${KEPT}) FILTER (WHERE o.payment_status IN ('PAID','PARTIALLY_REFUNDED')),0)::float AS service_charge,
+        COALESCE(SUM(o.delivery_fee * ${KEPT}) FILTER (WHERE o.payment_status IN ('PAID','PARTIALLY_REFUNDED')),0)::float AS delivery_fees,
         COALESCE(SUM(o.total_amount) FILTER (WHERE o.payment_status = 'PENDING'),0)::float AS outstanding,
         COUNT(*) FILTER (WHERE o.payment_status = 'PENDING')::int AS pending_orders,
         -- kitchen time: started cooking -> ready. Waiting before the kitchen picked it up is reported separately.
@@ -114,6 +119,8 @@ export class ReportsService {
         netSales: round2(net),
         subtotal: round2(totals.subtotal),
         gstCollected: round2(totals.gst_collected),
+        /** GST given back through credit notes on part-refunded bills in this range (T-086) */
+        gstRefunded: round2(totals.gst_refunded),
         serviceCharge: round2(totals.service_charge),
         // Delivery fees are part of gross sales, so subtotal + GST + service charge + delivery fees = gross on paid bills (T-086)
         deliveryFees: round2(totals.delivery_fees),

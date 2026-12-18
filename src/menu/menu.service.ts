@@ -75,13 +75,26 @@ export class MenuService {
         id: restaurant.id,
         name: restaurant.name,
         slug: restaurant.slug,
-        // the UPI ID is only ever sent to guests while the owner has confirmed it and UPI is switched on for this outlet
-        upiVpa: upiOffered(restaurant) ? restaurant.upiVpa : '',
+        // No UPI ID here (T-018): many are the owner's mobile number. `operations.payments.upi` says whether UPI is offered, and the
+        // ID itself reaches a guest only with their placed, unpaid order (the tracking view's `payee`).
         gstPercentage: Number(restaurant.gstPercentage),
         serviceChargePercentage: Number(restaurant.serviceChargePercentage ?? 0),
         isVegOnly: restaurant.isVegOnly,
         // `upi` and `online` are the EFFECTIVE answers: switched on AND actually usable (confirmed UPI ID / connected Razorpay account)
-        operations: (() => { const o = resolveOperations(restaurant.operations); return { ...o, payments: { ...o.payments, upi: upiOffered(restaurant), online: onlineOn } }; })(),
+        // Only what a guest needs to order: internal staff rules (who may settle a bill) stay out (T-018)
+        operations: (() => {
+          const o = resolveOperations(restaurant.operations);
+          return {
+            acceptingOrders: o.acceptingOrders,
+            pausedMessage: o.pausedMessage,
+            enforceHours: o.enforceHours,
+            hours: o.hours,
+            orderTypes: o.orderTypes,
+            payments: { ...o.payments, upi: upiOffered(restaurant), online: onlineOn },
+            avgPrepMinutes: o.avgPrepMinutes,
+            delivery: o.delivery,
+          };
+        })(),
         ordering: await this.orderingFor(restaurant),
       },
       categories: categories.map((c) => ({

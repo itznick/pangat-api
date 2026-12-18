@@ -36,12 +36,14 @@ export class OrdersController {
   /** Public diner order placement. Throttled per IP (a whole cafe can share one Wi-Fi address, so the cap is generous). */
   @Post()
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
-  @UseGuards(IdempotencyGuard)
+  @UseGuards(OptionalJwtAuthGuard, IdempotencyGuard)
   async create(
     @Body() dto: CreateOrderDto,
     @Headers('x-idempotency-key') idempotencyKey: string,
+    @Req() req?: any,
   ) {
-    const order = await this.ordersService.create(dto, idempotencyKey);
+    // A signed-in staff member taking a walk-in order at the counter is not held to the guest flood limits (T-094)
+    const order = await this.ordersService.create(dto, idempotencyKey, req?.user ?? null);
     return withMessage(order, 'Order placed successfully and fired to kitchen');
   }
 

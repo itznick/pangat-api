@@ -201,6 +201,7 @@ function createMockInventoryService(options = {}) {
           }
           return entity;
         },
+        find: async (entityClass, opts) => (entityClass.name === 'StockMovement' ? mockStockMovementRepo.find(opts) : []),
         findOne: async (entityClass, opts) => {
           if (entityClass.name === 'StockMovement') return mockStockMovementRepo.findOne(opts);
           if (entityClass.name === 'Recipe') return mockRecipeRepo.findOne(opts);
@@ -592,6 +593,24 @@ describe('InventoryService — Recipes & Automatic Deductions', () => {
   });
 
   describe('reverseInventoryForCancelledOrder', () => {
+    it('restores only what the order still holds after an edit already returned some stock', async () => {
+      // Ordered 2 portions (-400 g), edited down to 1 (+200 g returned), then cancelled: only 200 g may come back
+      const { service, ingredients } = createMockInventoryService({
+        ingredients: [
+          { id: 'ing-paneer', restaurantId: 'rest-uuid-1', name: 'Paneer', unit: UnitOfMeasure.GRAM, currentStock: 1800, isActive: true },
+        ],
+        movements: [
+          { id: 'mov-1', restaurantId: 'rest-uuid-1', ingredientId: 'ing-paneer', type: StockMovementType.ORDER_CONSUMPTION, quantity: -400, balanceAfter: 1600, referenceOrderId: 'ORD-150', idempotencyKey: 'ord-deduct-ORD-150-ing-paneer' },
+          { id: 'mov-2', restaurantId: 'rest-uuid-1', ingredientId: 'ing-paneer', type: StockMovementType.ORDER_CANCELLATION_REVERSAL, quantity: 200, balanceAfter: 1800, referenceOrderId: 'ORD-150', idempotencyKey: 'ord-edit-restore-ORD-150-ing-paneer-1' },
+        ],
+      });
+      await service.reverseInventoryForCancelledOrder('rest-uuid-1', 'ORD-150', actor, 'Cancelled');
+      assert.strictEqual(Number(ingredients.find((i) => i.id === 'ing-paneer').currentStock), 2000);
+      // a second call finds nothing outstanding
+      await service.reverseInventoryForCancelledOrder('rest-uuid-1', 'ORD-150', actor, 'Cancelled');
+      assert.strictEqual(Number(ingredients.find((i) => i.id === 'ing-paneer').currentStock), 2000);
+    });
+
     it('restores stock when order is cancelled before PREPARING', async () => {
       const { service, ingredients, movements } = createMockInventoryService({
         ingredients: [

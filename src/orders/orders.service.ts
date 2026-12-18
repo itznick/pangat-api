@@ -15,6 +15,9 @@ import {
 import { getOrderingStatus, resolveOperations, upiOffered } from '../restaurants/operations.js';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, EntityManager } from 'typeorm';
+import { computeTotals, fromPaise, toPaise, verifyModifiers } from './order-pricing.js';
+import { InsufficientStockException } from '../inventory/insufficient-stock.exception.js';
+
 import * as crypto from 'crypto';
 import { getSetting } from '../platform/settings.service.js';
 import { decideFeature, getOrgAccess } from '../subscriptions/subscription-access.js';
@@ -116,7 +119,7 @@ export class OrdersService {
     });
   }
 
-  async create(dto: CreateOrderDto, idempotencyKey: string): Promise<Order> {
+  async create(dto: CreateOrderDto, idempotencyKey: string, staffUser?: { role?: string; restaurantId?: string | null; organizationId?: string | null } | null): Promise<Order> {
     const requestHash = OrdersService.requestHashOf(dto);
     // Retried request (flaky network, double tap): hand back the order that was already created
     const already = await this.orderRepo.findOne({ where: { idempotencyKey }, relations: { items: true } });
@@ -136,8 +139,15 @@ export class OrdersService {
 
     // Flood protection (see limiter definitions above)
     const tooBusy = () => new HttpException('This outlet is receiving a very high number of orders right now. Please ask a staff member to take your order.', HttpStatus.TOO_MANY_REQUESTS);
-    if (!outletOrderLimiter.allow(restaurant.id)) throw tooBusy();
-    if (dto.tableNumber && !tableOrderLimiter.allow(`${restaurant.id}:${String(dto.tableNumber).trim().toUpperCase()}`)) throw tooBusy();
+    // Staff of this outlet (a walk-in taken at the counter) are not guests, so the guest flood limits do not apply to them (T-094)
+    const outletStaff = Boolean(staffUser && staffUser.role && staffUser.role !== StaffRole.CHEF && (
+      (staffUser.restaurantId && staffUser.restaurantId === restaurant.id) ||
+      (!staffUser.restaurantId && staffUser.organizationId && staffUser.organizationId === restaurant.organizationId)
+    ));
+    if (!outletStaff) {
+      if (!outletOrderLimiter.allow(restaurant.id)) throw tooBusy();
+      if (dto.tableNumber && !tableOrderLimiter.allow(`${restaurant.id}:${String(dto.tableNumber).trim().toUpperCase()}`)) throw tooBusy();
+    }
 
     // Platform-wide switch (incident response) and per-restaurant feature access
     if (getSetting<boolean>('general.publicOrderingEnabled') === false) {
@@ -260,7 +270,8 @@ export class OrdersService {
     if (hasPersonalData && dto.consentAccepted !== true) {
       throw new BadRequestException('Please accept the Privacy Notice to continue. We use your name and phone only to prepare and deliver your order.');
     }
-    if (orderType === OrderType.TAKEAWAY && (!dto.customerName || !dto.customerName.trim())) {
+    // A parcel taken at the counter by staff needs no guest name: the counter hands it over in person (T-094)
+    if (orderType === OrderType.TAKEAWAY && !outletStaff && (!dto.customerName || !dto.customerName.trim())) {
       throw new BadRequestException('Customer name is required for takeaway / parcel pickup');
     }
 
@@ -284,94 +295,20 @@ export class OrdersService {
     }
 
     // Server-Side Verification: Do NOT trust client-supplied item names, prices, or modifier amounts.
-    // Reload every item and modifier from the database, check restaurant ownership & availability.
-    let subtotal = 0;
-    const orderItems: OrderItem[] = [];
+    // Every dish and add-on is reloaded from the database (this outlet's, available, not deleted) and priced in whole paise.
+    const { orderItems, subtotalPaise } = await this.priceLines(restaurant, dto.items);
 
-    for (const itemDto of dto.items) {
-      const menuItem = await this.menuItemRepo.findOne({
-        where: { id: itemDto.menuItemId },
-        relations: { modifiers: true },
-      });
-
-      if (!menuItem) {
-        throw new BadRequestException(
-          `Menu item with ID '${itemDto.menuItemId}' does not exist`,
-        );
+    // Delivery is priced by the outlet's own rules (Settings → Operations → Delivery), never by the client
+    let deliveryFeePaise = 0;
+    if (orderType === OrderType.DELIVERY) {
+      deliveryFeePaise = toPaise(ops.delivery.feeRupees, 'The delivery fee');
+      const minPaise = toPaise(ops.delivery.minOrderRupees, 'The minimum delivery order');
+      if (subtotalPaise < minPaise) {
+        throw new BadRequestException(`The minimum order for delivery is ₹${fromPaise(minPaise).toFixed(2)}. Please add more items or choose takeaway.`);
       }
-
-      // Verify item belongs strictly to this restaurant
-      if (menuItem.restaurantId !== restaurant.id) {
-        throw new BadRequestException(
-          `Menu item '${menuItem.name}' does not belong to restaurant '${restaurant.name}'`,
-        );
-      }
-
-      // Verify item is currently available
-      if (!menuItem.isAvailable) {
-        throw new BadRequestException(
-          `Item '${menuItem.name}' is currently unavailable (out of stock)`,
-        );
-      }
-
-      const verifiedBasePrice = Number(menuItem.price);
-      const verifiedItemName = menuItem.name;
-
-      // Validate selected modifiers and compute verified modifier prices server-side
-      let verifiedModTotal = 0;
-      const verifiedSelectedModifiers: SelectedModifierSnapshot[] = [];
-
-      if (Array.isArray(itemDto.selectedModifiers) && itemDto.selectedModifiers.length > 0) {
-        const itemModifiers = menuItem.modifiers || [];
-        const validOptionsMap = new Map<string, number>();
-
-        for (const mod of itemModifiers) {
-          if (Array.isArray(mod.options)) {
-            for (const opt of mod.options) {
-              validOptionsMap.set(opt.name.trim().toLowerCase(), Number(opt.price));
-            }
-          }
-        }
-
-        for (const selected of itemDto.selectedModifiers) {
-          const optKey = (selected.name || '').trim().toLowerCase();
-          const officialPrice = validOptionsMap.get(optKey);
-          if (officialPrice === undefined) {
-            throw new BadRequestException(
-              `Invalid modifier selection '${selected.name}' for item '${menuItem.name}'`,
-            );
-          }
-          verifiedModTotal += officialPrice;
-          verifiedSelectedModifiers.push({
-            name: selected.name,
-            price: officialPrice,
-          });
-        }
-      }
-
-      const lineTotal = (verifiedBasePrice + verifiedModTotal) * itemDto.quantity;
-      subtotal += lineTotal;
-
-      const orderItem = this.orderItemRepo.create({
-        menuItemId: menuItem.id,
-        name: verifiedItemName,
-        price: verifiedBasePrice,
-        quantity: itemDto.quantity,
-        selectedModifiers: verifiedSelectedModifiers,
-        notes: itemDto.notes ? String(itemDto.notes).slice(0, 500) : null,
-      });
-      orderItems.push(orderItem);
     }
-
     // 0% GST is a legitimate setting (e.g. unregistered outlets): only fall back when the value is missing
-    const gstPct = Number(restaurant.gstPercentage ?? 5);
-    const gstAmount = Math.round(subtotal * (gstPct / 100) * 100) / 100;
-    const serviceChargePct = Number(restaurant.serviceChargePercentage ?? 0);
-    const serviceChargeAmount = Math.round(subtotal * (serviceChargePct / 100) * 100) / 100;
-
-    // Server-Authoritative Delivery Fee (standard flat delivery fee if delivery order, ₹30 or configured)
-    const serverDeliveryFee = orderType === OrderType.DELIVERY ? 30.00 : 0.00;
-    const totalAmount = Math.round((subtotal + gstAmount + serviceChargeAmount + serverDeliveryFee) * 100) / 100;
+    const totals = computeTotals(subtotalPaise, restaurant.gstPercentage ?? 5, restaurant.serviceChargePercentage ?? 0, deliveryFeePaise);
 
     // High-Entropy IDs: Replace enumerable sequential/4-digit IDs with high-entropy tracking token
     const trackingToken = crypto.randomBytes(24).toString('hex');
@@ -393,47 +330,54 @@ export class OrdersService {
       customerPhone: dto.customerPhone ? dto.customerPhone.trim() : null,
       deliveryAddress: dto.deliveryAddress ? dto.deliveryAddress.trim() : null,
       deliveryInstructions: dto.deliveryInstructions ? dto.deliveryInstructions.trim() : null,
-      deliveryFee: serverDeliveryFee,
+      deliveryFee: totals.deliveryFee,
       orderStatus: OrderStatus.RECEIVED,
       paymentStatus,
       paymentMethod: dto.paymentMethod || (orderType === OrderType.DELIVERY ? PaymentMethod.COD : PaymentMethod.PAY_AT_COUNTER),
-      subtotal,
-      gstAmount,
-      serviceChargeAmount,
-      totalAmount,
+      subtotal: totals.subtotal,
+      gstAmount: totals.gstAmount,
+      serviceChargeAmount: totals.serviceChargeAmount,
+      serviceChargePercent: Number(restaurant.serviceChargePercentage ?? 0),
+      totalAmount: totals.totalAmount,
       refundAmount: 0.00,
       idempotencyKey,
       requestHash,
       items: orderItems,
     });
 
-    let savedOrder: Order | undefined = undefined;
+    // The order and its stock deduction are ONE transaction (T-043): either both happen or neither does, and the kitchen is only told
+    // about an order once it is committed.
+    // Decided BEFORE the transaction: inside it every query must use its one connection, or concurrent orders exhaust the pool (T-074)
+    const deductStock = this.inventoryService ? await this.inventoryService.isInventoryEntitled(restaurant.id) : false;
+    let savedOrder: Order;
     try {
-      savedOrder = await this.orderRepo.save(order);
-
-      // Concurrency-safe automatic inventory deduction when order enters RECEIVED
-      if (this.inventoryService) {
-        await this.inventoryService.deductInventoryForOrder(
-          restaurant.id,
-          savedOrder.id,
-          dto.items.map((i) => ({ menuItemId: i.menuItemId, quantity: i.quantity, name: i.name })),
-        );
-      }
+      savedOrder = await this.dataSource.transaction(async (em) => {
+        const persisted = await em.getRepository(Order).save(order);
+        if (this.inventoryService && deductStock) {
+          await this.inventoryService.deductInventoryForOrder(
+            restaurant.id,
+            persisted.id,
+            orderItems.map((i) => ({ menuItemId: i.menuItemId!, quantity: i.quantity, name: i.name })),
+            em,
+          );
+        }
+        return persisted;
+      });
     } catch (err) {
       // A concurrent duplicate of the same request lost the race on the UNIQUE key: return the winner
       if ((err as any)?.code === '23505' && String((err as any)?.detail || '').includes('idempotency_key')) {
         const winner = await this.orderRepo.findOne({ where: { idempotencyKey }, relations: { items: true } });
         if (winner) return this.replayOrConflict(winner, dto, requestHash);
       }
-      // Clean up order so it is not left in a misleading RECEIVED state upon inventory failure
-      if (savedOrder && this.orderRepo.delete) {
-        try {
-          await this.orderRepo.delete({ id: savedOrder.id });
-        } catch {
-          // Ignore secondary cleanup error
-        }
+      // Stock levels are internal: the guest only learns which dish ran out (T-042)
+      if (err instanceof InsufficientStockException) {
+        if (this.inventoryService) void this.inventoryService.syncDishAvailability(restaurant.id).catch(() => undefined);
+        throw new BadRequestException(err.guestMessage());
       }
       throw err;
+    }
+    if (this.inventoryService) {
+      await this.inventoryService.syncDishAvailability(restaurant.id).catch(() => undefined);
     }
 
     // Update table status to PREPPING if found
@@ -451,6 +395,81 @@ export class OrdersService {
     });
 
     return savedOrder;
+  }
+
+  /**
+   * Price every requested line from the database: the dish must belong to this outlet, exist and be available; add-ons are checked
+   * against the dish's own groups (see order-pricing.ts). Returns the order lines and the subtotal in paise.
+   * `allowUnavailable` lets a staff edit keep a dish that sold out after it was ordered, up to the quantity already on the order.
+   */
+  private async priceLines(
+    restaurant: { id: string; name?: string | null },
+    items: CreateOrderDto['items'],
+    allowUnavailable: Map<string, number> = new Map(),
+    manager?: EntityManager,
+  ): Promise<{ orderItems: OrderItem[]; subtotalPaise: number }> {
+    // Inside a transaction, read on its connection (T-074)
+    const menuItems = manager ? manager.getRepository(MenuItem) : this.menuItemRepo;
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new BadRequestException('Order must contain at least one item');
+    }
+    const cache = new Map<string, MenuItem | null>();
+    const load = async (rawId: unknown): Promise<MenuItem | null> => {
+      const id = String(rawId ?? '').trim();
+      if (!cache.has(id)) {
+        try {
+          cache.set(id, await menuItems.findOne({ where: { id }, relations: { modifiers: true } }));
+        } catch (err) {
+          // A malformed id reaching the uuid column is the caller's mistake (400), never a server error
+          if ((err as any)?.code === '22P02') cache.set(id, null);
+          else throw err;
+        }
+      }
+      return cache.get(id) ?? null;
+    };
+    const requestedQty = new Map<string, number>();
+
+    let subtotalPaise = 0;
+    const orderItems: OrderItem[] = [];
+    for (const itemDto of items) {
+      const menuItem = await load(itemDto?.menuItemId);
+      if (!menuItem) {
+        throw new BadRequestException(`Menu item with ID '${itemDto?.menuItemId}' does not exist`);
+      }
+      // Verify item belongs strictly to this restaurant
+      if (menuItem.restaurantId !== restaurant.id) {
+        throw new BadRequestException(`Menu item '${menuItem.name}' does not belong to restaurant '${restaurant.name ?? ''}'`);
+      }
+      const quantity = Number(itemDto.quantity);
+      if (!Number.isInteger(quantity) || quantity < 1 || quantity > 99) {
+        throw new BadRequestException(`Quantity for '${menuItem.name}' must be a whole number from 1 to 99`);
+      }
+      const totalQty = (requestedQty.get(menuItem.id) || 0) + quantity;
+      requestedQty.set(menuItem.id, totalQty);
+      // The 99 limit is per dish, not per line: two lines of 99 of the same dish are one order of 198 (T-079)
+      if (totalQty > 99) {
+        throw new BadRequestException(`At most 99 of '${menuItem.name}' can be ordered at once`);
+      }
+      if (menuItem.isAvailable === false && totalQty > (allowUnavailable.get(menuItem.id) || 0)) {
+        throw new BadRequestException(`Item '${menuItem.name}' is currently unavailable (out of stock)`);
+      }
+
+      const basePaise = toPaise(menuItem.price, `'${menuItem.name}'`);
+      const { snapshots, unitAddOnPaise } = verifyModifiers(menuItem, itemDto.selectedModifiers);
+      subtotalPaise += (basePaise + unitAddOnPaise) * quantity;
+
+      orderItems.push(
+        this.orderItemRepo.create({
+          menuItemId: menuItem.id,
+          name: menuItem.name,
+          price: fromPaise(basePaise),
+          quantity,
+          selectedModifiers: snapshots,
+          notes: itemDto.notes ? String(itemDto.notes).trim().slice(0, 500) || null : null,
+        }),
+      );
+    }
+    return { orderItems, subtotalPaise };
   }
 
   async findAll(
@@ -491,6 +510,11 @@ export class OrdersService {
       if (s === 'ARCHIVED') {
         query.andWhere('order.orderStatus IN (:...archivedStatuses)', {
           archivedStatuses: [OrderStatus.COMPLETED, OrderStatus.CANCELLED],
+        });
+      } else if (s === 'OPEN') {
+        // Everything still being worked on, however old: the dashboard's table map needs every open order (T-087)
+        query.andWhere('order.orderStatus NOT IN (:...closedStatuses)', {
+          closedStatuses: [OrderStatus.COMPLETED, OrderStatus.CANCELLED],
         });
       } else if (Object.values(OrderStatus).includes(s as OrderStatus)) {
         query.andWhere('order.orderStatus = :status', { status: s });
@@ -728,6 +752,60 @@ export class OrdersService {
       throw new ForbiddenException('Access denied: Order does not belong to authorized restaurant');
     }
 
+    this.assertForwardTransition(order, status, staffUser); // fast fail before taking a lock
+
+    // Decide and write on the LOCKED row (two taps, two devices): the second request sees the first's result, and the audit record
+    // commits with the change.
+    let previousStatus = order.orderStatus;
+    const saved = await this.orderRepo.manager.transaction(async (em) => {
+      const locked = await this.lockOrder(em, order.id);
+      this.assertForwardTransition(locked, status, staffUser);
+      previousStatus = locked.orderStatus;
+      locked.orderStatus = status;
+      const now = new Date();
+      if (status === OrderStatus.PREPARING && !locked.preparingAt) {
+        locked.preparingAt = now;
+      } else if (status === OrderStatus.READY && !locked.readyAt) {
+        locked.readyAt = now;
+      } else if (status === OrderStatus.DISPATCHED) {
+        locked.dispatchedAt = now;
+        locked.dispatchedByStaffId = staffUser?.id || null;
+      } else if (status === OrderStatus.COMPLETED) {
+        locked.completedAt = now;
+        if (locked.orderType === OrderType.DELIVERY) {
+          locked.deliveredAt = now;
+        }
+      }
+      const persisted = await em.getRepository(Order).save(locked);
+      await this.auditService.record({
+        restaurantId: locked.restaurantId,
+        entityType: 'ORDER',
+        entityId: locked.id,
+        action: AuditAction.ORDER_STATUS_CHANGED,
+        staffId: staffUser?.id || null,
+        staffName: staffUser?.name || null,
+        staffRole: staffUser?.role || null,
+        metadata: { previousStatus, newStatus: status },
+      }, em);
+      return persisted;
+    });
+
+    // Synchronize table status
+    let restaurantSlug: string | undefined = order.restaurant?.slug;
+    if (!restaurantSlug && order.restaurantId) {
+      const rest = await this.restaurantRepo.findOne({ where: { id: order.restaurantId } });
+      restaurantSlug = rest?.slug;
+    }
+    await this.syncTableStatus(saved, restaurantSlug);
+
+    // Notify rooms
+    this.eventsGateway.emitOrderStatus(id, status, { ...saved, restaurant: { slug: restaurantSlug } }, restaurantSlug);
+
+    return saved;
+  }
+
+  /** The forward lifecycle and who may move it, checked against the order's current state. */
+  private assertForwardTransition(order: Order, status: OrderStatus, staffUser?: any): void {
     // Completed and Cancelled orders are terminal
     if (order.orderStatus === OrderStatus.COMPLETED) {
       throw new BadRequestException('Cannot update status of COMPLETED order. Completed orders are immutable.');
@@ -781,49 +859,6 @@ export class OrdersService {
       }
     }
 
-    const previousStatus = order.orderStatus;
-    order.orderStatus = status;
-    const now = new Date();
-    if (status === OrderStatus.PREPARING && !order.preparingAt) {
-      order.preparingAt = now;
-    } else if (status === OrderStatus.READY && !order.readyAt) {
-      order.readyAt = now;
-    } else if (status === OrderStatus.DISPATCHED) {
-      order.dispatchedAt = now;
-      order.dispatchedByStaffId = staffUser?.id || null;
-    } else if (status === OrderStatus.COMPLETED) {
-      order.completedAt = now;
-      if (order.orderType === OrderType.DELIVERY) {
-        order.deliveredAt = now;
-      }
-    }
-
-    const saved = await this.orderRepo.save(order);
-
-    // Operational audit logging
-    await this.auditService.record({
-      restaurantId: order.restaurantId,
-      entityType: 'ORDER',
-      entityId: order.id,
-      action: AuditAction.ORDER_STATUS_CHANGED,
-      staffId: staffUser?.id || null,
-      staffName: staffUser?.name || null,
-      staffRole: staffUser?.role || null,
-      metadata: { previousStatus, newStatus: status },
-    });
-
-    // Synchronize table status
-    let restaurantSlug: string | undefined = order.restaurant?.slug;
-    if (!restaurantSlug && order.restaurantId) {
-      const rest = await this.restaurantRepo.findOne({ where: { id: order.restaurantId } });
-      restaurantSlug = rest?.slug;
-    }
-    await this.syncTableStatus(order, restaurantSlug);
-
-    // Notify rooms
-    this.eventsGateway.emitOrderStatus(id, status, { ...saved, restaurant: { slug: restaurantSlug } }, restaurantSlug);
-
-    return saved;
   }
 
   async regressStatus(
@@ -864,22 +899,27 @@ export class OrdersService {
       );
     }
 
+    // Write on the LOCKED row and only if nobody moved the ticket in the meantime; the audit record commits with the change
     const previousStatus = order.orderStatus;
-    order.orderStatus = dto.targetStatus;
-
-    const saved = await this.orderRepo.save(order);
-
-    // Operational audit log
-    await this.auditService.record({
-      restaurantId: order.restaurantId,
-      entityType: 'ORDER',
-      entityId: order.id,
-      action: AuditAction.ORDER_STAGE_REGRESSED,
-      staffId: staffUser?.id || null,
-      staffName: staffUser?.name || null,
-      staffRole: staffUser?.role || null,
-      reason: dto.reason.trim(),
-      metadata: { previousStatus, newStatus: dto.targetStatus },
+    const saved = await this.orderRepo.manager.transaction(async (em) => {
+      const locked = await this.lockOrder(em, order.id);
+      if (locked.orderStatus !== previousStatus) {
+        throw new ConflictException(`This order just moved to ${locked.orderStatus}. Refresh and try again.`);
+      }
+      locked.orderStatus = dto.targetStatus;
+      const persisted = await em.getRepository(Order).save(locked);
+      await this.auditService.record({
+        restaurantId: locked.restaurantId,
+        entityType: 'ORDER',
+        entityId: locked.id,
+        action: AuditAction.ORDER_STAGE_REGRESSED,
+        staffId: staffUser?.id || null,
+        staffName: staffUser?.name || null,
+        staffRole: staffUser?.role || null,
+        reason: dto.reason.trim(),
+        metadata: { previousStatus, newStatus: dto.targetStatus },
+      }, em);
+      return persisted;
     });
 
     let restaurantSlug: string | undefined = order.restaurant?.slug;
@@ -887,7 +927,7 @@ export class OrdersService {
       const rest = await this.restaurantRepo.findOne({ where: { id: order.restaurantId } });
       restaurantSlug = rest?.slug;
     }
-    await this.syncTableStatus(order, restaurantSlug);
+    await this.syncTableStatus(saved, restaurantSlug);
 
     this.eventsGateway.emitOrderStatus(id, dto.targetStatus, { ...saved, restaurant: { slug: restaurantSlug } }, restaurantSlug);
 
@@ -938,6 +978,11 @@ export class OrdersService {
           throw new ForbiddenException('Cancelling an order in PREPARING or READY stage requires manager or owner authorization.');
         }
       }
+      // Cancelling a PAID bill starts a refund, so it needs the same people who can refund (T-090)
+      if (locked.paymentStatus === PaymentStatus.PAID && staffUser?.role
+        && ![StaffRole.STORE_MANAGER, StaffRole.SUPER_OWNER, StaffRole.PLATFORM_SUPER_ADMIN].includes(staffUser.role)) {
+        throw new ForbiddenException('This bill is already paid, so cancelling it starts a refund. Ask a manager or the owner to cancel it.');
+      }
       previousStatus = locked.orderStatus;
       const previousPaymentStatus = locked.paymentStatus;
 
@@ -985,18 +1030,21 @@ export class OrdersService {
           metadata: { refundableAmount: persisted.totalAmount },
         }, em);
       }
+      // Reverse stock exactly once if an order is cancelled before PREPARING, in the SAME transaction as the cancellation.
+      // After PREPARING begins, NO automatic stock restoration is permitted.
+      if (previousStatus === OrderStatus.RECEIVED && this.inventoryService) {
+        await this.inventoryService.reverseInventoryForCancelledOrder(
+          locked.restaurantId,
+          locked.id,
+          staffUser,
+          fullReason,
+          em,
+        );
+      }
       return persisted;
     });
-
-    // Reverse stock exactly once if an order is cancelled before PREPARING.
-    // After PREPARING begins, NO automatic stock restoration is permitted.
     if (previousStatus === OrderStatus.RECEIVED && this.inventoryService) {
-      await this.inventoryService.reverseInventoryForCancelledOrder(
-        order.restaurantId,
-        order.id,
-        staffUser,
-        fullReason,
-      );
+      await this.inventoryService.syncDishAvailability(order.restaurantId).catch(() => undefined);
     }
 
     let restaurantSlug: string | undefined = order.restaurant?.slug;
@@ -1004,7 +1052,7 @@ export class OrdersService {
       const rest = await this.restaurantRepo.findOne({ where: { id: order.restaurantId } });
       restaurantSlug = rest?.slug;
     }
-    await this.syncTableStatus(order, restaurantSlug);
+    await this.syncTableStatus(saved, restaurantSlug);
 
     this.eventsGateway.emitOrderStatus(id, OrderStatus.CANCELLED, { ...saved, restaurant: { slug: restaurantSlug } }, restaurantSlug);
 
@@ -1038,128 +1086,91 @@ export class OrdersService {
       throw new BadRequestException(`Order items cannot be edited while order is in ${order.orderStatus} status.`);
     }
 
-    return this.dataSource.transaction(async (manager) => {
-      const itemMap = new Map<string, MenuItem>();
-      const modifierPriceMap = new Map<string, number>();
-
-      for (const itemDto of dto.items) {
-        if (!itemMap.has(itemDto.menuItemId)) {
-          const menuItem = await manager.findOne(MenuItem, {
-            where: { id: itemDto.menuItemId, restaurantId: order.restaurantId },
-          });
-          if (!menuItem) {
-            throw new BadRequestException(`Menu item "${itemDto.name}" (${itemDto.menuItemId}) does not exist in this restaurant`);
-          }
-          if (menuItem.isAvailable === false) {
-            throw new BadRequestException(`Menu item "${menuItem.name}" is currently out of stock`);
-          }
-          itemMap.set(itemDto.menuItemId, menuItem);
-        }
-
-        if (itemDto.selectedModifiers && itemDto.selectedModifiers.length > 0) {
-          for (const mod of itemDto.selectedModifiers) {
-            const modKey = `${itemDto.menuItemId}:${mod.name}`;
-            if (!modifierPriceMap.has(modKey)) {
-              const modifiers = await manager.find(Modifier, {
-                where: { menuItemId: itemDto.menuItemId },
-              });
-              for (const m of modifiers) {
-                if (Array.isArray(m.options)) {
-                  for (const opt of m.options) {
-                    modifierPriceMap.set(`${m.menuItemId}:${opt.name}`, Number(opt.price));
-                  }
-                }
-              }
-            }
-          }
-        }
+    let lockedSlug: string | undefined;
+    // Decided BEFORE the transaction so nothing inside it needs a second pool connection (T-074)
+    const adjustStock = this.inventoryService ? await this.inventoryService.isInventoryEntitled(order.restaurantId) : false;
+    const updatedOrder = await this.dataSource.transaction(async (manager) => {
+      // Decide on the LOCKED row: an edit racing a payment, a status change or another edit sees the other's result
+      const locked = await this.lockOrder(manager, order.id);
+      lockedSlug = locked.restaurant?.slug;
+      if (locked.paymentStatus === PaymentStatus.PAID || locked.billNumber) {
+        throw new BadRequestException('This bill is already paid and numbered, so its items cannot be changed. Cancel it for a refund and place a new order, or add the extra items as a separate order.');
+      }
+      if (locked.orderStatus !== OrderStatus.RECEIVED) {
+        throw new BadRequestException(`Order items cannot be edited while order is in ${locked.orderStatus} status.`);
       }
 
-      let subtotal = 0;
-      const newItems: OrderItem[] = [];
-
-      for (const itemDto of dto.items) {
-        const menuItem = itemMap.get(itemDto.menuItemId)!;
-        const verifiedModifiers: SelectedModifierSnapshot[] = [];
-        let itemModifiersPrice = 0;
-
-        if (itemDto.selectedModifiers && itemDto.selectedModifiers.length > 0) {
-          for (const mod of itemDto.selectedModifiers) {
-            const modKey = `${itemDto.menuItemId}:${mod.name}`;
-            const dbPrice = modifierPriceMap.get(modKey);
-            const modPrice = dbPrice !== undefined ? dbPrice : Number(mod.price || 0);
-            verifiedModifiers.push({ name: mod.name, price: modPrice });
-            itemModifiersPrice += modPrice;
-          }
-        }
-
-        const itemBasePrice = Number(menuItem.price);
-        const itemLineTotal = (itemBasePrice + itemModifiersPrice) * itemDto.quantity;
-        subtotal += itemLineTotal;
-
-        const orderItem = manager.create(OrderItem, {
-          orderId: order.id,
-          menuItemId: menuItem.id,
-          name: menuItem.name,
-          price: itemBasePrice,
-          quantity: itemDto.quantity,
-          selectedModifiers: verifiedModifiers,
-          notes: itemDto.notes || null,
-        });
-        newItems.push(orderItem);
+      // A dish that sold out after it was ordered may stay on the order at up to its original quantity; nothing new can be added
+      const alreadyOrdered = new Map<string, number>();
+      for (const i of locked.items || []) {
+        if (i.menuItemId) alreadyOrdered.set(i.menuItemId, (alreadyOrdered.get(i.menuItemId) || 0) + Number(i.quantity));
       }
+      // Same pricing rules as guest ordering: unknown add-ons are refused, never priced from the request (T-006)
+      const { orderItems: newItems, subtotalPaise } = await this.priceLines(
+        { id: locked.restaurantId, name: locked.restaurant?.name }, dto.items, alreadyOrdered, manager);
+      for (const i of newItems) i.orderId = locked.id;
 
       // Snapshot previous items for exact delta inventory adjustment
-      const previousOrderItems = (order.items || []).map((i) => ({
+      const previousOrderItems = (locked.items || []).map((i) => ({
         menuItemId: i.menuItemId || '',
         quantity: i.quantity,
         name: i.name,
       }));
 
-      // Server-Authoritative Tax Calculation from Restaurant Configuration
-      const restaurant = await manager.findOne(Restaurant, { where: { id: order.restaurantId } });
-      const gstPct = Number(restaurant?.gstPercentage ?? 5);
-      const gstAmount = Math.round(subtotal * (gstPct / 100) * 100) / 100;
+      // GST at the outlet's current rate (the bill is not issued yet); the service charge keeps the rate the order was placed with
+      const restaurant = await manager.findOne(Restaurant, { where: { id: locked.restaurantId } });
+      // A staff edit cannot take a delivery order below the outlet's delivery minimum either (T-080)
+      if (locked.orderType === OrderType.DELIVERY) {
+        const minPaise = toPaise(resolveOperations(restaurant?.operations).delivery.minOrderRupees, 'The minimum delivery order');
+        if (subtotalPaise < minPaise) {
+          throw new BadRequestException(`This delivery order would fall below the minimum of ₹${fromPaise(minPaise).toFixed(2)}. Keep more items, or change it to takeaway.`);
+        }
+      }
+      const prevSubtotalPaise = Math.round(Number(locked.subtotal || 0) * 100);
+      const prevServicePaise = Math.round(Number(locked.serviceChargeAmount || 0) * 100);
+      // The stored rate (T-081); older orders without one fall back to the rate implied by their amounts
+      const storedRate = locked.serviceChargePercent;
+      const serviceRatePct = storedRate !== null && storedRate !== undefined
+        ? Number(storedRate)
+        : prevSubtotalPaise > 0 ? (prevServicePaise * 100) / prevSubtotalPaise : 0;
+      const totals = computeTotals(
+        subtotalPaise,
+        restaurant?.gstPercentage ?? 5,
+        serviceRatePct,
+        Math.round(Number(locked.deliveryFee || 0) * 100),
+      );
 
-      // Preserve Server Delivery Fee for delivery orders
-      const deliveryFee = Number(order.deliveryFee || 0);
-      // Keep the service charge the order was priced with at creation (rate changes do not re-price open orders)
-      const serviceChargeRate = Number(order.serviceChargeAmount || 0) > 0 && Number(order.subtotal) > 0
-        ? Number(order.serviceChargeAmount) / Number(order.subtotal)
-        : 0;
-      const serviceChargeAmount = Math.round(subtotal * serviceChargeRate * 100) / 100;
-      const totalAmount = Math.round((subtotal + gstAmount + serviceChargeAmount + deliveryFee) * 100) / 100;
+      const previousSubtotal = locked.subtotal;
+      const previousTotal = locked.totalAmount;
+      const previousItemsCount = locked.items?.length || 0;
 
-      const previousSubtotal = order.subtotal;
-      const previousTotal = order.totalAmount;
-      const previousItemsCount = order.items?.length || 0;
-
-      // Adjust inventory by quantity difference only (no duplicate deductions or ghost balances)
-      if (this.inventoryService) {
+      // Adjust inventory by quantity difference only, inside this transaction (no duplicate deductions or ghost balances)
+      if (this.inventoryService && adjustStock) {
         await this.inventoryService.adjustInventoryForOrderEdit(
-          order.restaurantId,
-          order.id,
+          locked.restaurantId,
+          locked.id,
           previousOrderItems,
           newItems.map((i) => ({ menuItemId: i.menuItemId!, quantity: i.quantity, name: i.name })),
           staffUser,
+          manager,
         );
       }
 
-      await manager.delete(OrderItem, { orderId: order.id });
+      await manager.delete(OrderItem, { orderId: locked.id });
       await manager.save(OrderItem, newItems);
 
-      order.subtotal = subtotal;
-      order.gstAmount = gstAmount;
-      order.serviceChargeAmount = serviceChargeAmount;
-      order.totalAmount = totalAmount;
-      order.items = newItems;
+      locked.subtotal = totals.subtotal;
+      locked.gstAmount = totals.gstAmount;
+      locked.serviceChargeAmount = totals.serviceChargeAmount;
+      locked.totalAmount = totals.totalAmount;
+      locked.items = newItems;
 
-      const updatedOrder = await manager.save(Order, order);
+      const persisted = await manager.save(Order, locked);
 
       await this.auditService.record({
-        restaurantId: order.restaurantId,
+        restaurantId: locked.restaurantId,
         entityType: 'ORDER',
-        entityId: order.id,
+        entityId: locked.id,
         action: AuditAction.ORDER_ITEMS_EDITED,
         staffId: staffUser?.id || null,
         staffName: staffUser?.name || null,
@@ -1167,18 +1178,35 @@ export class OrdersService {
         reason: 'Items and quantities updated by staff during RECEIVED stage',
         metadata: {
           previousSubtotal,
-          newSubtotal: subtotal,
+          newSubtotal: totals.subtotal,
           previousTotal,
-          newTotal: totalAmount,
+          newTotal: totals.totalAmount,
           previousItemsCount,
           newItemsCount: newItems.length,
         },
-      });
-
-      this.eventsGateway.emitOrderUpdated(order.id, updatedOrder, updatedOrder.restaurant?.slug);
-
-      return updatedOrder;
+      }, manager);
+      return persisted;
+    }).catch((err) => {
+      if (err instanceof InsufficientStockException) {
+        throw new BadRequestException(`Not enough stock: ${err.message}`);
+      }
+      throw err;
     });
+
+    if (this.inventoryService) await this.inventoryService.syncDishAvailability(order.restaurantId).catch(() => undefined);
+    this.eventsGateway.emitOrderUpdated(order.id, updatedOrder, lockedSlug);
+    return updatedOrder;
+  }
+
+  /**
+   * A bill can be refunded after a cancellation (REFUND_PENDING), after an earlier part refund, or, once it is SERVED (COMPLETED),
+   * straight from PAID, e.g. a part refund for a cold dish (T-089): a served order cannot be cancelled, so this is its only refund
+   * route. A paid order that is not served yet is still refunded by cancelling it. Who may refund is decided by the controller
+   * (owner or manager), and every refund gets a credit note against the bill.
+   */
+  private static canRefund(o: { paymentStatus: string; orderStatus: string }): boolean {
+    if (o.paymentStatus === PaymentStatus.REFUND_PENDING || o.paymentStatus === PaymentStatus.PARTIALLY_REFUNDED) return true;
+    return o.paymentStatus === PaymentStatus.PAID && o.orderStatus === OrderStatus.COMPLETED;
   }
 
   async processRefund(
@@ -1203,8 +1231,8 @@ export class OrdersService {
       if (!this.onlinePayments) throw new BadRequestException('Refunding through Razorpay is not available.');
       const replay = (await this.orderRepo.manager.query('SELECT 1 FROM order_refunds WHERE order_id = $1 AND idempotency_key = $2', [order.id, dto.idempotencyKey]))[0];
       if (!replay) {
-        if (order.paymentStatus !== PaymentStatus.REFUND_PENDING && order.paymentStatus !== PaymentStatus.PARTIALLY_REFUNDED) {
-          throw new BadRequestException(`Cannot process refund for order with payment status ${order.paymentStatus}. Order must be in REFUND_PENDING or PARTIALLY_REFUNDED.`);
+        if (!OrdersService.canRefund(order)) {
+          throw new BadRequestException(`Cannot process refund for order with payment status ${order.paymentStatus}. A paid order is refunded by cancelling it, or directly once it has been served.`);
         }
         const refundable = Math.max(0, Math.round((Number(order.totalAmount) - Number(order.refundAmount || 0)) * 100) / 100);
         const wanted = dto.amount !== undefined ? Math.round(Number(dto.amount) * 100) / 100 : refundable;
@@ -1235,9 +1263,9 @@ export class OrdersService {
       if (locked.paymentStatus === PaymentStatus.REFUNDED) {
         throw new BadRequestException('Order is already fully refunded.');
       }
-      if (locked.paymentStatus !== PaymentStatus.REFUND_PENDING && locked.paymentStatus !== PaymentStatus.PARTIALLY_REFUNDED) {
+      if (!OrdersService.canRefund(locked)) {
         throw new BadRequestException(
-          `Cannot process refund for order with payment status ${locked.paymentStatus}. Order must be in REFUND_PENDING or PARTIALLY_REFUNDED.`,
+          `Cannot process refund for order with payment status ${locked.paymentStatus}. A paid order is refunded by cancelling it, or directly once it has been served.`,
         );
       }
 

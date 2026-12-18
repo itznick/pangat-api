@@ -13,8 +13,10 @@ const MAX_DAYS = 400;
 /** Parse YYYY-MM-DD (the outlet's local calendar day). */
 function parseDay(v: string | undefined, label: string): string | null {
   if (!v) return null;
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(Date.parse(v))) {
-    throw new BadRequestException(`${label} must be a date in YYYY-MM-DD format`);
+  // JavaScript reads 2026-02-30 as 2 March, so the parsed date must give back the same text; Postgres also refuses year 0 (T-083)
+  const t = /^\d{4}-\d{2}-\d{2}$/.test(v) ? Date.parse(`${v}T00:00:00Z`) : NaN;
+  if (Number.isNaN(t) || new Date(t).toISOString().slice(0, 10) !== v || Number(v.slice(0, 4)) < 2000) {
+    throw new BadRequestException(`${label} must be a real date in YYYY-MM-DD format, from the year 2000 on`);
   }
   return v;
 }
@@ -55,6 +57,7 @@ export class ReportsService {
         COALESCE(SUM(o.subtotal) FILTER (WHERE o.payment_status IN ('PAID','PARTIALLY_REFUNDED')),0)::float AS subtotal,
         COALESCE(SUM(o.gst_amount) FILTER (WHERE o.payment_status IN ('PAID','PARTIALLY_REFUNDED')),0)::float AS gst_collected,
         COALESCE(SUM(o.service_charge_amount) FILTER (WHERE o.payment_status IN ('PAID','PARTIALLY_REFUNDED')),0)::float AS service_charge,
+        COALESCE(SUM(o.delivery_fee) FILTER (WHERE o.payment_status IN ('PAID','PARTIALLY_REFUNDED')),0)::float AS delivery_fees,
         COALESCE(SUM(o.total_amount) FILTER (WHERE o.payment_status = 'PENDING'),0)::float AS outstanding,
         COUNT(*) FILTER (WHERE o.payment_status = 'PENDING')::int AS pending_orders,
         -- kitchen time: started cooking -> ready. Waiting before the kitchen picked it up is reported separately.
@@ -88,7 +91,8 @@ export class ReportsService {
       SELECT oi.name, SUM(oi.quantity)::int AS quantity,
              SUM((oi.price + COALESCE((SELECT SUM((m->>'price')::numeric) FROM jsonb_array_elements(oi.selected_modifiers) m),0)) * oi.quantity)::float AS revenue
       FROM order_items oi JOIN orders o ON o.id = oi.order_id
-      WHERE ${base} GROUP BY oi.name ORDER BY quantity DESC, revenue DESC LIMIT 10`);
+      WHERE ${base} AND o.payment_status IN ('PAID','PARTIALLY_REFUNDED')
+      GROUP BY oi.name ORDER BY quantity DESC, revenue DESC LIMIT 10`); // sold means paid: unpaid and pending orders are left out (T-086)
 
     // Cancelled orders are outside every sales figure; what was handed back for them is reported separately
     const [cancelled] = await q(`
@@ -111,6 +115,8 @@ export class ReportsService {
         subtotal: round2(totals.subtotal),
         gstCollected: round2(totals.gst_collected),
         serviceCharge: round2(totals.service_charge),
+        // Delivery fees are part of gross sales, so subtotal + GST + service charge + delivery fees = gross on paid bills (T-086)
+        deliveryFees: round2(totals.delivery_fees),
         outstanding: round2(totals.outstanding),
         averageOrderValue: totals.paid_orders ? round2(totals.gross_sales / totals.paid_orders) : 0,
         avgKitchenMinutes: round1(totals.avg_kitchen_minutes),

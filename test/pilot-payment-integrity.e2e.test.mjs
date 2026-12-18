@@ -296,13 +296,13 @@ describe('Guest UPI goes only to the outlet\'s own, owner-confirmed ID', () => {
   it('an outlet whose ID the owner has NOT confirmed offers no UPI: not in the public menu, and UPI orders are refused', async () => {
     const o = await onboard('u1');
     const m = await menu(o.slug);
-    assert.equal(m.restaurant.upiVpa, '', 'the ID is not even sent to guests');
+    assert.equal(m.restaurant.upiVpa, undefined, 'the ID is not even sent to guests');
     assert.equal(m.restaurant.operations.payments.upi, false);
     const r = await upiOrder(o.slug, await firstItem(o.slug));
     assert.equal(r.status, 400);
     assert.match(JSON.stringify(r.body.message), /UPI payment is not available/);
     const outlet = await call('GET', `/restaurants/${o.slug}`);
-    assert.equal(outlet.data.upiVpa, '', 'the anonymous outlet profile does not leak it either');
+    assert.equal(outlet.data.upiVpa, undefined, 'the anonymous outlet profile does not leak it either');
   });
 
   it('the owner confirms the exact ID on file; then it is offered, and tracking shows THIS outlet\'s ID and name', async () => {
@@ -312,7 +312,7 @@ describe('Guest UPI goes only to the outlet\'s own, owner-confirmed ID', () => {
     const ok = await confirm(o, 'u2shop@upi');
     assert.equal(ok.status, 201, JSON.stringify(ok.body));
     const m = await menu(o.slug);
-    assert.equal(m.restaurant.upiVpa, 'u2shop@upi');
+    assert.equal(m.restaurant.operations.payments.upi, true); // offered; the ID itself comes with the order (T-018)
     assert.equal(m.restaurant.operations.payments.upi, true);
     const item = await firstItem(o.slug);
     const ord = await upiOrder(o.slug, item);
@@ -331,12 +331,14 @@ describe('Guest UPI goes only to the outlet\'s own, owner-confirmed ID', () => {
     const ch = await call('PATCH', `/restaurants/${o.slug}/settings`, { token: o.token, body: { upiVpa: 'newid@upi' } });
     assert.equal(ch.status, 200, JSON.stringify(ch.body));
     const m = await menu(o.slug);
-    assert.equal(m.restaurant.upiVpa, '');
+    assert.equal(m.restaurant.upiVpa, undefined);
     assert.equal(m.restaurant.operations.payments.upi, false);
     assert.equal((await upiOrder(o.slug, await firstItem(o.slug))).status, 400);
     assert.equal((await confirm(o, 'u3shop@upi')).status, 400, 'the old ID can no longer be confirmed');
     assert.equal((await confirm(o, 'newid@upi')).status, 201);
-    assert.equal((await menu(o.slug)).restaurant.upiVpa, 'newid@upi');
+    // the menu only says UPI is offered; the UPI ID itself reaches a guest with their order (T-018)
+    assert.equal((await menu(o.slug)).restaurant.operations.payments.upi, true);
+    assert.equal((await menu(o.slug)).restaurant.upiVpa, undefined);
   });
 
   it('an invalid ID is rejected everywhere it can be entered (settings, sign-up, new outlet)', async () => {
@@ -346,7 +348,7 @@ describe('Guest UPI goes only to the outlet\'s own, owner-confirmed ID', () => {
     // blank is NOT invalid: it means "no UPI yet" (the owner adds and confirms their own later). Nothing is invented in its place.
     const blank = await call('POST', '/auth/onboard', { body: body('u4c', { upiVpa: '' }) });
     assert.equal(blank.status, 201, JSON.stringify(blank.body));
-    assert.equal((await menu(blank.data.outlet.slug)).restaurant.upiVpa, '', 'no destination, no UPI offered');
+    assert.equal((await menu(blank.data.outlet.slug)).restaurant.operations.payments.upi, false, 'no destination, no UPI offered');
   });
 
   it('UPI switched off for the outlet: no UPI even with a confirmed ID', async () => {
@@ -355,7 +357,7 @@ describe('Guest UPI goes only to the outlet\'s own, owner-confirmed ID', () => {
     assert.equal((await call('PATCH', `/restaurants/${o.slug}/settings`, { token: o.token, body: { operations: { payments: { upi: false } } } })).status, 200);
     const m = await menu(o.slug);
     assert.equal(m.restaurant.operations.payments.upi, false);
-    assert.equal(m.restaurant.upiVpa, '', 'not sent while UPI is off');
+    assert.equal(m.restaurant.upiVpa, undefined, 'not sent while UPI is off');
     assert.equal((await upiOrder(o.slug, await firstItem(o.slug))).status, 400);
   });
 

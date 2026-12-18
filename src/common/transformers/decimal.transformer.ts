@@ -15,3 +15,13 @@ export class DecimalTransformer implements ValueTransformer {
 }
 
 export const decimalTransformer = new DecimalTransformer();
+
+/** Like decimalTransformer, but keeps NULL as null (for columns where "not recorded" differs from 0). */
+export const nullableDecimalTransformer: ValueTransformer = {
+  to: (data?: number | null) => (data === undefined ? undefined : data === null ? null : Number(data)),
+  from: (data?: string | number | null) => {
+    if (data === null || data === undefined) return null;
+    const parsed = typeof data === 'number' ? data : parseFloat(data);
+    return isNaN(parsed) ? null : parsed;
+  },
+};

@@ -1,3 +1,4 @@
+import { IsNotDisposableEmail } from '../../common/security/disposable-email.js';
 // ─────────────────────────────────────────────────────────────────────────────
 // src/auth/dto/onboard.dto.ts
 // Multi-tenant Brand, Outlet, and Floor batch onboarding DTO
@@ -27,6 +28,7 @@ export class StoreManagerDto {
   @ValidateIf((o) => typeof o.email === 'string' && o.email.trim().length > 0)
   @IsEmail({}, { message: 'Please provide a valid store manager email' })
   @IsOptional()
+  @IsNotDisposableEmail()
   email?: string;
 
   @IsString()
@@ -49,6 +51,7 @@ export class OnboardDto {
   mobileNumber: string;
 
   @IsEmail({}, { message: 'Please provide a valid owner email' })
+  @IsNotDisposableEmail()
   email: string;
 
   @IsString()

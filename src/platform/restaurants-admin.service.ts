@@ -1,3 +1,4 @@
+import { deviceLockedAccounts, withDeviceLock } from '../auth/login-device-locks.js';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { EventsGateway } from '../events/events.gateway.js';
@@ -106,6 +107,7 @@ export class RestaurantsAdminService {
        FROM organizations o LEFT JOIN LATERAL (SELECT * FROM staff WHERE organization_id = o.id AND role = 'SUPER_OWNER' ORDER BY created_at LIMIT 1) ow ON true WHERE o.id = $1`,
       [id],
     );
+    const deviceLocks = deviceLockedAccounts();
     const [outlets, users, subscription, stats, flags, tickets, notesCount, usage] = await Promise.all([
       this.ds.query(
         `SELECT r.id, r.name, r.slug, r.branch_area, r.phone, r.email, r.is_active, r.upi_vpa, r.gstin, r.gst_percentage::float AS gst_percentage, r.created_at,
@@ -152,7 +154,7 @@ export class RestaurantsAdminService {
       organization: org,
       owner: org.owner_id ? { id: org.owner_id, name: org.owner_name, email: org.owner_email, phone: org.owner_phone, lastLoginAt: org.owner_last_login_at, isActive: org.owner_active } : null,
       outlets: outletRows,
-      users,
+      users: users.map((u: any) => withDeviceLock(u, deviceLocks)), // per-device sign-in locks show as Locked too (T-075)
       subscription,
       stats: stats[0],
       onboarding: ob,

@@ -36,6 +36,25 @@ export class AttemptLimiter {
     this.hits.delete(key);
   }
 
+  /** Forget every key that starts with `prefix` (e.g. all devices of one account after an admin unlock). */
+  clearPrefix(prefix: string): number {
+    let n = 0;
+    for (const k of [...this.hits.keys()]) {
+      if (k.startsWith(prefix)) {
+        this.hits.delete(k);
+        n += 1;
+      }
+    }
+    return n;
+  }
+
+  /** Keys that are locked right now, with when each lock ends. */
+  lockedKeys(now = Date.now()): Array<{ key: string; lockedUntil: number }> {
+    const out: Array<{ key: string; lockedUntil: number }> = [];
+    for (const [key, e] of this.hits) if (e.lockedUntil > now) out.push({ key, lockedUntil: e.lockedUntil });
+    return out;
+  }
+
   private prune(now: number) {
     for (const [k, v] of this.hits) {
       if (v.lockedUntil < now && now - v.first > this.windowMs) this.hits.delete(k);

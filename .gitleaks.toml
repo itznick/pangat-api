@@ -15,4 +15,7 @@ regexes = [
   '''Lotus-Bell-Pune-77''',
   '''Mango-Tree-Kothrud-31''',
   '''Banyan-Leaf-Wada-58''',
+  # Stock-movement idempotency keys in a test fixture (not credentials); flagged by the generic-api-key rule
+  '''ord-deduct-ORD-150-ing-paneer''',
+  '''ord-edit-restore-ORD-150-ing-paneer-1''',
 ]

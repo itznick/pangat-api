@@ -18,6 +18,8 @@ import { decimalTransformer } from '../../common/transformers/decimal.transforme
 export interface SelectedModifierSnapshot {
   name: string;
   price: number;
+  /** The add-on group the option came from (e.g. "Size"); absent on orders placed before groups were recorded. */
+  group?: string;
 }
 
 @Index('idx_order_items_order', ['orderId'])

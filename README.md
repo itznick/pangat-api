@@ -59,7 +59,7 @@ Each restaurant connects its own Razorpay account (OAuth, KYC on Razorpay's page
 * Every entry carries who, their role, from which IP and browser, and the request id (also returned to clients in the `X-Request-Id` header).
 * Money and security actions (cancel, refund, mark paid, settings, staff, menu, tables, passwords) are saved **in the same transaction** as their audit entry; if the record cannot be written the action fails.
 * Pangat staff opening a restaurant's console data is logged (`MERCHANT_DATA_VIEWED/CHANGED`, category PRIVACY) and shown to the owner under Settings → Activity. It needs the `merchant.view` permission.
-* `TRUST_PROXY_HOPS` (default 1) must equal the number of proxies in front of the API, so the recorded IP is the real client.
+* `TRUST_PROXY_HOPS`: leave unset on Render. By default only private-network proxies are trusted, so the recorded IP is the visitor's public address however many internal hops there are. Set a whole number only where the proxies have public addresses.
 
 ## Security model (summary)
 

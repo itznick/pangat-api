@@ -6,6 +6,7 @@ import { FeatureGuard, RequireFeature } from '../common/guards/feature.guard.js'
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Headers,
   Param,
@@ -29,6 +30,13 @@ import { Roles } from '../common/decorators/roles.decorator.js';
 import { StaffRole } from '../common/enums/index.js';
 import { withMessage } from '../common/interceptors/response.interceptor.js';
 
+/** Purchase costs are for the people who buy stock: the kitchen sees quantities only. */
+function hideCostFor<T extends object>(user: any, ingredient: T): T {
+  if (user?.role !== StaffRole.CHEF || user?.isPlatformAdmin) return ingredient;
+  const { costPerUnit: _cost, ...rest } = ingredient as T & { costPerUnit?: unknown };
+  return rest as T;
+}
+
 @Controller('inventory')
 @UseGuards(JwtAuthGuard, RolesGuard, TenantGuard, FeatureGuard)
 @RequireFeature('INVENTORY')
@@ -37,16 +45,19 @@ export class InventoryController {
 
   /**
    * List all ingredients for the authorized outlet.
+   * Access (T-046): owner and manager manage stock; the kitchen reads stock, alerts, movements and recipes but not purchase costs;
+   * floor staff and cashiers have no inventory access.
    */
   @Get('ingredients')
-  @Roles(StaffRole.SUPER_OWNER, StaffRole.STORE_MANAGER, StaffRole.CHEF, StaffRole.STEWARD)
+  @Roles(StaffRole.SUPER_OWNER, StaffRole.STORE_MANAGER, StaffRole.CHEF)
   async findAllIngredients(
     @Query('restaurantId') restaurantId: string,
     @Query('activeOnly') activeOnly?: string,
+    @Req() req?: any,
   ) {
     const isOnlyActive = activeOnly === 'true' || activeOnly === '1';
     const ingredients = await this.inventoryService.findAllIngredients(restaurantId, isOnlyActive);
-    return withMessage(ingredients, 'Ingredients retrieved successfully');
+    return withMessage(ingredients.map((i) => hideCostFor(req?.user, i)), 'Ingredients retrieved successfully');
   }
 
   /**
@@ -76,9 +87,10 @@ export class InventoryController {
   async findIngredient(
     @Param('id') id: string,
     @Query('restaurantId') restaurantId?: string,
+    @Req() req?: any,
   ) {
     const ingredient = await this.inventoryService.findIngredientById(id, restaurantId);
-    return withMessage(ingredient, 'Ingredient retrieved successfully');
+    return withMessage(hideCostFor(req?.user, ingredient), 'Ingredient retrieved successfully');
   }
 
   /**
@@ -196,5 +208,19 @@ export class InventoryController {
   ) {
     const recipe = await this.inventoryService.upsertRecipe(restaurantId, dto, req?.user);
     return withMessage(recipe, 'Recipe saved successfully');
+  }
+
+  /**
+   * Remove a dish's recipe so it stops deducting stock (T-064). Same people who may change recipes.
+   */
+  @Delete('recipes/menu-item/:menuItemId')
+  @Roles(StaffRole.SUPER_OWNER, StaffRole.STORE_MANAGER)
+  async removeRecipe(
+    @Param('menuItemId') menuItemId: string,
+    @Query('restaurantId') restaurantId: string,
+    @Req() req: any,
+  ) {
+    const result = await this.inventoryService.removeRecipe(restaurantId, menuItemId, req?.user);
+    return withMessage(result, 'Recipe removed. This dish no longer deducts stock.');
   }
 }

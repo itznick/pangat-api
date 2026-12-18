@@ -1,3 +1,4 @@
+import { IsNotDisposableEmail } from '../../common/security/disposable-email.js';
 import {
   IsEmail,
   IsNotEmpty,
@@ -21,6 +22,7 @@ export class ProvisionRestaurantDto {
 
   @IsEmail()
   @IsNotEmpty()
+  @IsNotDisposableEmail()
   email: string;
 
   @IsString()

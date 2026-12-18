@@ -16,7 +16,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { EntityManager } from 'typeorm';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { Table } from '../tables/entities/table.entity.js';
 import { Staff } from '../auth/entities/staff.entity.js';
 import { Restaurant } from '../restaurants/entities/restaurant.entity.js';
@@ -99,6 +99,18 @@ async function enforce(
 }
 
 /**
+ * T-041: an outlet that belongs to no organisation has no plan, and used to skip every limit. It now fails closed; a platform
+ * admin's recorded override (the same mechanism that lets support go past a limit) still works while the outlet is being linked.
+ */
+function refuseUnplanned(override: LimitOverride | null): void {
+  if (override) return;
+  throw new ForbiddenException({
+    message: 'This outlet is not linked to a Pangat account plan yet, so it cannot add tables or staff. Please contact Pangat support.',
+    code: 'OUTLET_WITHOUT_PLAN',
+  });
+}
+
+/**
  * Take the outlet lock and make sure `adding` more tables fit the plan. Call inside the transaction that inserts the tables.
  * Each outlet is checked on its own (the limit is per outlet).
  */
@@ -111,7 +123,9 @@ export async function reserveTableCapacity(
   context = 'table',
 ): Promise<void> {
   const outlet = await lockOutlet(em, restaurantId);
-  if (!outlet?.organizationId || !ctx) return;
+  if (!outlet) return;
+  if (!outlet.organizationId) return refuseUnplanned(override);
+  if (!ctx) return;
   const current = await countOutletTables(em, restaurantId);
   await enforce(em, outlet.organizationId, 'tables', current, adding, override, restaurantId, context, ctx);
 }
@@ -126,7 +140,9 @@ export async function reserveStaffSeat(
   context = 'staff',
 ): Promise<void> {
   const outlet = await lockOutlet(em, restaurantId);
-  if (!outlet?.organizationId || !ctx) return;
+  if (!outlet) return;
+  if (!outlet.organizationId) return refuseUnplanned(override);
+  if (!ctx) return;
   const current = await countStaffSeats(em, restaurantId);
   await enforce(em, outlet.organizationId, 'staff', current, adding, override, restaurantId, context, ctx);
 }

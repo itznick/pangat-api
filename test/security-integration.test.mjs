@@ -368,6 +368,9 @@ describe('4. P1: Order Pricing, Verification & Public Tracking Security', () => 
       mockMenuItemRepo,
       {},
       mockGateway,
+      undefined,
+      // the order is saved inside a transaction (with its stock deduction)
+      { transaction: async (cb) => cb({ getRepository: () => mockOrderRepo }) },
     )
 
     // Attacker attempts to buy ₹350 dish for ₹10

@@ -114,7 +114,7 @@ function createMockOrdersService(initialOrder, options = {}) {
           }
           return [];
         },
-        getRepository: () => ({
+        getRepository: (entity) => (entity?.name === 'MenuItem' ? mockMenuItemRepo : {
           // the locked re-read: the current committed order
           findOne: async ({ where }) => (currentOrder && currentOrder.id === where.id ? currentOrder : null),
           save: async (val) => {
@@ -277,7 +277,11 @@ describe('Feature 1 — Suite 1: Order State Transitions & Regressions', () => {
 
 describe('Feature 1 — Suite 2: Order Item Editing (Option A: Conservative)', () => {
   const menuItems = {
-    'item-1': { id: 'item-1', name: 'Paneer Tikka', price: 250, isAvailable: true, restaurantId: 'rest-uuid-1' },
+    // add-on groups come with the dish (the service loads them as the dish's `modifiers` relation)
+    'item-1': {
+      id: 'item-1', name: 'Paneer Tikka', price: 250, isAvailable: true, restaurantId: 'rest-uuid-1',
+      modifiers: [{ id: 'mod-1', menuItemId: 'item-1', name: 'Cheese Topping', type: 'MULTIPLE', isRequired: false, options: [{ name: 'Cheese Topping', price: 30 }] }],
+    },
     'item-2': { id: 'item-2', name: 'Butter Naan', price: 40, isAvailable: true, restaurantId: 'rest-uuid-1' },
     'item-out': { id: 'item-out', name: 'Mango Lassi', price: 80, isAvailable: false, restaurantId: 'rest-uuid-1' },
   };
@@ -370,7 +374,57 @@ describe('Feature 1 — Suite 2: Order Item Editing (Option A: Conservative)', (
           'rest-uuid-1',
           steward,
         ),
-      (err) => err.status === 400 && /currently out of stock/.test(err.message),
+      (err) => err.status === 400 && /out of stock/.test(err.message),
+    );
+  });
+});
+
+describe('Feature 1 — Suite 2b: Staff edits cannot invent prices (T-006)', () => {
+  const menuItems = {
+    'item-1': {
+      id: 'item-1', name: 'Paneer Tikka', price: 250, isAvailable: true, restaurantId: 'rest-uuid-1',
+      modifiers: [{ id: 'mod-1', menuItemId: 'item-1', name: 'Extras', type: 'MULTIPLE', isRequired: false, options: [{ name: 'Cheese', price: 30 }] }],
+    },
+    'item-sold': { id: 'item-sold', name: 'Lassi', price: 80, isAvailable: false, restaurantId: 'rest-uuid-1' },
+  };
+  const base = () => ({
+    id: 'ORD-260', restaurantId: 'rest-uuid-1', tableNumber: 'T01', orderStatus: OrderStatus.RECEIVED, paymentStatus: PaymentStatus.PENDING,
+    subtotal: 330, gstAmount: 16.5, totalAmount: 346.5,
+    items: [
+      { id: 'a', menuItemId: 'item-1', name: 'Paneer Tikka', price: 250, quantity: 1, selectedModifiers: [] },
+      { id: 'b', menuItemId: 'item-sold', name: 'Lassi', price: 80, quantity: 1, selectedModifiers: [] },
+    ],
+  });
+  const steward = { id: 'staff-2', role: StaffRole.STEWARD };
+
+  it('refuses an add-on that is not on the menu instead of charging the price sent by the client', async () => {
+    const { service } = createMockOrdersService(base(), { menuItems });
+    await assert.rejects(
+      () => service.editItems('ORD-260', { items: [{ menuItemId: 'item-1', quantity: 1, selectedModifiers: [{ name: 'Gold Leaf', price: 1 }] }] }, 'rest-uuid-1', steward),
+      (err) => err.status === 400 && /Invalid modifier selection 'Gold Leaf'/.test(err.message),
+    );
+  });
+
+  it('keeps a dish that sold out after it was ordered, but does not allow more of it', async () => {
+    const { service } = createMockOrdersService(base(), { menuItems });
+    const kept = await service.editItems('ORD-260', { items: [
+      { menuItemId: 'item-1', quantity: 2 },
+      { menuItemId: 'item-sold', quantity: 1 },
+    ] }, 'rest-uuid-1', steward);
+    assert.equal(kept.subtotal, 580); // 2 x 250 + 80, all from the menu
+
+    const { service: s2 } = createMockOrdersService(base(), { menuItems });
+    await assert.rejects(
+      () => s2.editItems('ORD-260', { items: [{ menuItemId: 'item-sold', quantity: 2 }] }, 'rest-uuid-1', steward),
+      (err) => err.status === 400 && /out of stock/.test(err.message),
+    );
+  });
+
+  it('refuses edits once the order is paid', async () => {
+    const { service } = createMockOrdersService({ ...base(), paymentStatus: PaymentStatus.PAID }, { menuItems });
+    await assert.rejects(
+      () => service.editItems('ORD-260', { items: [{ menuItemId: 'item-1', quantity: 1 }] }, 'rest-uuid-1', steward),
+      (err) => err.status === 400 && /already paid/.test(err.message),
     );
   });
 });
@@ -586,5 +640,64 @@ describe('Feature 1 — Suite 4: Refund Processing & Idempotency', () => {
         ),
       (err) => err.status === 400 && /Cannot process refund for order with payment status PENDING/.test(err.message),
     );
+  });
+});
+
+describe('T-081: a staff edit keeps the service charge rate the order was placed with', () => {
+  const menuItems = {
+    'item-1': { id: 'item-1', name: 'Coffee', price: 99.99, isAvailable: true, restaurantId: 'rest-uuid-1', modifiers: [] },
+    'item-2': { id: 'item-2', name: 'Mint', price: 0.01, isAvailable: true, restaurantId: 'rest-uuid-1', modifiers: [] },
+  };
+  const order = (over) => ({
+    id: 'ORD-281', restaurantId: 'rest-uuid-1', tableNumber: 'T01', orderStatus: OrderStatus.RECEIVED, paymentStatus: PaymentStatus.PENDING,
+    items: [{ id: 'a', menuItemId: 'item-2', name: 'Mint', price: 0.01, quantity: 1, selectedModifiers: [] }],
+    subtotal: 0.01, gstAmount: 0, serviceChargeAmount: 0, totalAmount: 0.01, deliveryFee: 0, ...over,
+  });
+  const manager = { id: 'mgr-1', role: StaffRole.STORE_MANAGER };
+
+  it('charges 7.5% of the new subtotal even when the first service charge rounded to zero', async () => {
+    const { service } = createMockOrdersService(order({ serviceChargePercent: 7.5 }), { menuItems });
+    const edited = await service.editItems('ORD-281', { items: [{ menuItemId: 'item-1', quantity: 99 }] }, 'rest-uuid-1', manager);
+    assert.equal(edited.subtotal, 9899.01);
+    assert.equal(edited.serviceChargeAmount, 742.43); // 7.5% of 9,899.01, to the paisa
+  });
+
+  it('older orders without a stored rate are edited as before', async () => {
+    const { service } = createMockOrdersService(order({ serviceChargePercent: null, items: [{ id: 'a', menuItemId: 'item-1', name: 'Coffee', price: 99.99, quantity: 1, selectedModifiers: [] }], subtotal: 99.99, serviceChargeAmount: 7.5 }), { menuItems });
+    const edited = await service.editItems('ORD-281', { items: [{ menuItemId: 'item-1', quantity: 2 }] }, 'rest-uuid-1', manager);
+    assert.equal(edited.subtotal, 199.98);
+    assert.ok(edited.serviceChargeAmount > 14.9 && edited.serviceChargeAmount < 15.1);
+  });
+});
+
+describe('T-089: part refund on a bill that was paid and served', () => {
+  it('lets a manager refund part of a PAID, COMPLETED bill', async () => {
+    const order = {
+      id: 'ORD-489', restaurantId: 'rest-uuid-1', orderStatus: OrderStatus.COMPLETED, paymentStatus: PaymentStatus.PAID,
+      billNumber: 'TEST/2627/000009', totalAmount: 420, refundAmount: 0,
+    };
+    const { service, getOrder } = createMockOrdersService(order);
+    const manager = { id: 'mgr-1', role: StaffRole.STORE_MANAGER };
+    await service.processRefund('ORD-489', { refundMethod: 'COUNTER_CASH', amount: 50, reason: 'Cold food', idempotencyKey: 'rf-489-a' }, 'rest-uuid-1', manager);
+    assert.equal(getOrder().refundAmount, 50);
+    assert.equal(getOrder().paymentStatus, PaymentStatus.PARTIALLY_REFUNDED);
+    await assert.rejects(
+      () => service.processRefund('ORD-489', { refundMethod: 'COUNTER_CASH', amount: 371, reason: 'Too much', idempotencyKey: 'rf-489-b' }, 'rest-uuid-1', manager),
+      (err) => err.status === 400 && /exceeds maximum refundable/.test(err.message),
+    );
+  });
+});
+
+describe('T-090 and T-080: paid cancels and delivery minimums', () => {
+  it('a steward cannot cancel a paid bill; a manager can', async () => {
+    const paid = () => ({ id: 'ORD-490', restaurantId: 'rest-uuid-1', orderStatus: OrderStatus.RECEIVED, paymentStatus: PaymentStatus.PAID, totalAmount: 300, refundAmount: 0, items: [] });
+    const { service } = createMockOrdersService(paid());
+    await assert.rejects(
+      () => service.cancelOrder('ORD-490', { reason: 'guest left' }, 'rest-uuid-1', { id: 's-1', role: StaffRole.STEWARD }),
+      (err) => err.status === 403 && /already paid/.test(err.message),
+    );
+    const { service: s2, getOrder } = createMockOrdersService(paid());
+    await s2.cancelOrder('ORD-490', { reason: 'guest left' }, 'rest-uuid-1', { id: 'm-1', role: StaffRole.STORE_MANAGER });
+    assert.equal(getOrder().paymentStatus, PaymentStatus.REFUND_PENDING);
   });
 });

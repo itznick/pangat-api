@@ -69,6 +69,12 @@ describe('two-factor service and sign-in', async () => {
     return { svc, staff, audits, repo }
   }
   const nowCode = (secret) => T.totpCode(secret, T.totpStep())
+  // The replay checks below compare codes of the SAME 30-second step. Started in the last seconds of a step, the next
+  // nowCode() falls in a new step and is (correctly) accepted, so the test waits for a fresh step instead of failing.
+  const awayFromStepEdge = async (needMs = 8000) => {
+    const left = 30_000 - (Date.now() % 30_000)
+    if (left < needMs) await new Promise((r) => setTimeout(r, left + 50))
+  }
 
   it('set-up stores the secret ENCRYPTED and enforces nothing until the first code is proven', async () => {
     const { svc, staff } = build()
@@ -85,6 +91,7 @@ describe('two-factor service and sign-in', async () => {
     assert.ok(!JSON.stringify(staff.totpRecoveryHashes).includes(recoveryCodes[0])); assert.equal(audits.at(-1).action === 'TWO_FACTOR_ENABLED' || audits.at(-1).action === 'ADMIN_TWO_FACTOR_ENABLED', true)
   })
   it('a code works once; a recovery code works once; wrong codes are counted and lock out', async () => {
+    await awayFromStepEdge()
     const { svc, staff } = build()
     const { secret } = await svc.setup('s1')
     const { recoveryCodes } = await svc.enable('s1', nowCode(secret))

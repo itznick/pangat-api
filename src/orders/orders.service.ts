@@ -338,6 +338,7 @@ export class OrdersService {
       gstAmount: totals.gstAmount,
       serviceChargeAmount: totals.serviceChargeAmount,
       serviceChargePercent: Number(restaurant.serviceChargePercentage ?? 0),
+      gstOnCharges: true,
       totalAmount: totals.totalAmount,
       refundAmount: 0.00,
       idempotencyKey,
@@ -577,7 +578,11 @@ export class OrdersService {
     if (!order) throw new NotFoundException('Order not found');
     const r = order.restaurant ?? (await this.restaurantRepo.findOne({ where: { id: order.restaurantId } }));
     const money = (n: unknown) => Math.round(Number(n || 0) * 100) / 100;
-    const taxable = money(order.subtotal);
+    const itemsTotal = money(order.subtotal);
+    // GST is on food + service charge + delivery fee for orders placed under that rule, on the food alone before it (T-097)
+    const taxable = order.gstOnCharges
+      ? money(itemsTotal + money(order.serviceChargeAmount) + money(order.deliveryFee))
+      : itemsTotal;
     const gst = money(order.gstAmount);
     const cgst = money(gst / 2); // intra-state supply: the GST is split equally between CGST and SGST
     const creditNotes = await this.orderRepo.manager.query(
@@ -598,6 +603,9 @@ export class OrdersService {
         const unit = money(Number(i.price) + mods.reduce((a: number, m: any) => a + Number(m.price || 0), 0));
         return { name: i.name, quantity: Number(i.quantity), unitPrice: unit, amount: money(unit * Number(i.quantity)), modifiers: mods.map((m: any) => m.name) };
       }),
+      itemsTotal,
+      /** true: service charge and delivery fee are inside the taxable value, so the bill lists them before GST */
+      gstOnCharges: Boolean(order.gstOnCharges),
       taxableValue: taxable,
       gst: { ratePercent: taxable > 0 ? Math.round((gst / taxable) * 10000) / 100 : 0, cgst, sgst: money(gst - cgst), total: gst },
       serviceCharge: money(order.serviceChargeAmount),
@@ -1138,6 +1146,7 @@ export class OrdersService {
         restaurant?.gstPercentage ?? 5,
         serviceRatePct,
         Math.round(Number(locked.deliveryFee || 0) * 100),
+        locked.gstOnCharges === true, // an order billed before GST on charges keeps its own rule (T-097)
       );
 
       const previousSubtotal = locked.subtotal;

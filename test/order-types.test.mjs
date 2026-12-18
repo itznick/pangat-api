@@ -232,8 +232,8 @@ describe('Feature 2 — Suite 2: Delivery Workflow, Verification & Fee Security'
     assert.equal(order.deliveryFee, 30.00);
     // Subtotal = 400, GST 5% = 20, Delivery Fee = 30 -> Total = 450
     assert.equal(order.subtotal, 400);
-    assert.equal(order.gstAmount, 20);
-    assert.equal(order.totalAmount, 450);
+    assert.equal(order.gstAmount, 21.5); // 5% of food + delivery fee (400 + 30), T-097
+    assert.equal(order.totalAmount, 451.5);
     assert.equal(order.paymentStatus, PaymentStatus.PENDING);
   });
 

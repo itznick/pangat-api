@@ -22,7 +22,7 @@ import {
 } from '../../common/enums/index.js';
 import { Restaurant } from '../../restaurants/entities/restaurant.entity.js';
 import { OrderItem } from './order-item.entity.js';
-import { decimalTransformer } from '../../common/transformers/decimal.transformer.js';
+import { decimalTransformer, nullableDecimalTransformer } from '../../common/transformers/decimal.transformer.js';
 
 @Index('idx_orders_restaurant_created', ['restaurantId', 'createdAt'])
 @Index('idx_orders_restaurant_status', ['restaurantId', 'orderStatus'])
@@ -135,6 +135,10 @@ export class Order {
 
   @Column({ name: 'service_charge_amount', type: 'decimal', precision: 10, scale: 2, default: 0, transformer: decimalTransformer })
   serviceChargeAmount: number;
+
+  /** The outlet's service charge % when the order was placed; edits re-price with it (T-081). NULL on older orders. */
+  @Column({ name: 'service_charge_percent', type: 'decimal', precision: 5, scale: 2, nullable: true, transformer: nullableDecimalTransformer })
+  serviceChargePercent: number | null;
 
   @Column({ name: 'total_amount', type: 'decimal', precision: 10, scale: 2, transformer: decimalTransformer })
   totalAmount: number;

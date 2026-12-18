@@ -329,6 +329,7 @@ export class OrdersService {
       subtotal: totals.subtotal,
       gstAmount: totals.gstAmount,
       serviceChargeAmount: totals.serviceChargeAmount,
+      serviceChargePercent: Number(restaurant.serviceChargePercentage ?? 0),
       totalAmount: totals.totalAmount,
       refundAmount: 0.00,
       idempotencyKey,
@@ -960,6 +961,11 @@ export class OrdersService {
           throw new ForbiddenException('Cancelling an order in PREPARING or READY stage requires manager or owner authorization.');
         }
       }
+      // Cancelling a PAID bill starts a refund, so it needs the same people who can refund (T-090)
+      if (locked.paymentStatus === PaymentStatus.PAID && staffUser?.role
+        && ![StaffRole.STORE_MANAGER, StaffRole.SUPER_OWNER, StaffRole.PLATFORM_SUPER_ADMIN].includes(staffUser.role)) {
+        throw new ForbiddenException('This bill is already paid, so cancelling it starts a refund. Ask a manager or the owner to cancel it.');
+      }
       previousStatus = locked.orderStatus;
       const previousPaymentStatus = locked.paymentStatus;
 
@@ -1096,9 +1102,20 @@ export class OrdersService {
 
       // GST at the outlet's current rate (the bill is not issued yet); the service charge keeps the rate the order was placed with
       const restaurant = await manager.findOne(Restaurant, { where: { id: locked.restaurantId } });
+      // A staff edit cannot take a delivery order below the outlet's delivery minimum either (T-080)
+      if (locked.orderType === OrderType.DELIVERY) {
+        const minPaise = toPaise(resolveOperations(restaurant?.operations).delivery.minOrderRupees, 'The minimum delivery order');
+        if (subtotalPaise < minPaise) {
+          throw new BadRequestException(`This delivery order would fall below the minimum of ₹${fromPaise(minPaise).toFixed(2)}. Keep more items, or change it to takeaway.`);
+        }
+      }
       const prevSubtotalPaise = Math.round(Number(locked.subtotal || 0) * 100);
       const prevServicePaise = Math.round(Number(locked.serviceChargeAmount || 0) * 100);
-      const serviceRatePct = prevSubtotalPaise > 0 ? (prevServicePaise * 100) / prevSubtotalPaise : 0;
+      // The stored rate (T-081); older orders without one fall back to the rate implied by their amounts
+      const storedRate = locked.serviceChargePercent;
+      const serviceRatePct = storedRate !== null && storedRate !== undefined
+        ? Number(storedRate)
+        : prevSubtotalPaise > 0 ? (prevServicePaise * 100) / prevSubtotalPaise : 0;
       const totals = computeTotals(
         subtotalPaise,
         restaurant?.gstPercentage ?? 5,
@@ -1164,6 +1181,17 @@ export class OrdersService {
     return updatedOrder;
   }
 
+  /**
+   * A bill can be refunded after a cancellation (REFUND_PENDING), after an earlier part refund, or, once it is SERVED (COMPLETED),
+   * straight from PAID, e.g. a part refund for a cold dish (T-089): a served order cannot be cancelled, so this is its only refund
+   * route. A paid order that is not served yet is still refunded by cancelling it. Who may refund is decided by the controller
+   * (owner or manager), and every refund gets a credit note against the bill.
+   */
+  private static canRefund(o: { paymentStatus: string; orderStatus: string }): boolean {
+    if (o.paymentStatus === PaymentStatus.REFUND_PENDING || o.paymentStatus === PaymentStatus.PARTIALLY_REFUNDED) return true;
+    return o.paymentStatus === PaymentStatus.PAID && o.orderStatus === OrderStatus.COMPLETED;
+  }
+
   async processRefund(
     id: string,
     dto: ProcessRefundDto,
@@ -1186,8 +1214,8 @@ export class OrdersService {
       if (!this.onlinePayments) throw new BadRequestException('Refunding through Razorpay is not available.');
       const replay = (await this.orderRepo.manager.query('SELECT 1 FROM order_refunds WHERE order_id = $1 AND idempotency_key = $2', [order.id, dto.idempotencyKey]))[0];
       if (!replay) {
-        if (order.paymentStatus !== PaymentStatus.REFUND_PENDING && order.paymentStatus !== PaymentStatus.PARTIALLY_REFUNDED) {
-          throw new BadRequestException(`Cannot process refund for order with payment status ${order.paymentStatus}. Order must be in REFUND_PENDING or PARTIALLY_REFUNDED.`);
+        if (!OrdersService.canRefund(order)) {
+          throw new BadRequestException(`Cannot process refund for order with payment status ${order.paymentStatus}. A paid order is refunded by cancelling it, or directly once it has been served.`);
         }
         const refundable = Math.max(0, Math.round((Number(order.totalAmount) - Number(order.refundAmount || 0)) * 100) / 100);
         const wanted = dto.amount !== undefined ? Math.round(Number(dto.amount) * 100) / 100 : refundable;
@@ -1218,9 +1246,9 @@ export class OrdersService {
       if (locked.paymentStatus === PaymentStatus.REFUNDED) {
         throw new BadRequestException('Order is already fully refunded.');
       }
-      if (locked.paymentStatus !== PaymentStatus.REFUND_PENDING && locked.paymentStatus !== PaymentStatus.PARTIALLY_REFUNDED) {
+      if (!OrdersService.canRefund(locked)) {
         throw new BadRequestException(
-          `Cannot process refund for order with payment status ${locked.paymentStatus}. Order must be in REFUND_PENDING or PARTIALLY_REFUNDED.`,
+          `Cannot process refund for order with payment status ${locked.paymentStatus}. A paid order is refunded by cancelling it, or directly once it has been served.`,
         );
       }
 

@@ -92,8 +92,20 @@ describe('credit notes', () => {
     const c2 = await issueCreditNote(em, o, 50, 'spilt', { name: 'Mgr' }, new Date('2026-11-22T11:00:00Z'))
     assert.match(c1, /\/C00001$/); assert.match(c2, /\/C00002$/); assert.ok(o.billNumber, 'the bill the credit refers to must exist')
     assert.deepEqual(state.docs.map((d) => d.kind), ['BILL', 'CREDIT_NOTE', 'CREDIT_NOTE'])
-    assert.equal(state.docs[1].params[4], 100); assert.equal(state.docs[1].params[5], 'wrong dish')
+    assert.equal(state.docs[1].params[4], 100); assert.equal(state.docs[1].params[7], 'wrong dish')
+    // no tax split passed: the taxable value and GST columns stay empty rather than guessed (T-116)
+    assert.equal(state.docs[1].params[5], null); assert.equal(state.docs[1].params[6], null)
     assert.match(o.billNumber, /\/000001$/, 'bill series is independent of the credit-note series')
+  })
+})
+
+describe('credit note tax split (T-116)', () => {
+  it('records the taxable value and GST the credit note reverses', async () => {
+    const { em, state } = fakeDb()
+    const o = order({ id: 'gst', billNumber: 'AB12/2627/000009', totalAmount: 239.4 })
+    await issueCreditNote(em, o, 119.7, 'cold food', { name: 'Mgr' }, new Date('2026-12-18T10:00:00Z'), { taxableValue: 114, gstAmount: 5.7 })
+    const cn = state.docs.find((d) => d.kind === 'CREDIT_NOTE')
+    assert.equal(cn.params[4], 119.7); assert.equal(cn.params[5], 114); assert.equal(cn.params[6], 5.7)
   })
 })
 

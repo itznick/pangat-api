@@ -1,3 +1,4 @@
+import { fromPaise, taxableBasePaise, type TaxedOrder } from '../orders/order-pricing.js';
 import { EntityManager } from 'typeorm';
 
 /**
@@ -53,7 +54,7 @@ export async function nextSerial(em: EntityManager, restaurantId: string, kind: 
   return Number(row.last_value);
 }
 
-export interface BillableOrder {
+export interface BillableOrder extends TaxedOrder {
   id: string;
   restaurantId: string;
   totalAmount: number | string;
@@ -68,8 +69,15 @@ export async function issueBillNumber(em: EntityManager, order: BillableOrder, a
   const fy = fiscalYearOf(when);
   const number = formatDocumentNumber('BILL', prefix, fy, await nextSerial(em, order.restaurantId, 'BILL', fy));
   await em.query(
-    `INSERT INTO tax_documents (restaurant_id, order_id, kind, number, fiscal_year, amount, issued_by, issued_at) VALUES ($1,$2,'BILL',$3,$4,$5,$6,$7)`,
-    [order.restaurantId, order.id, number, fy, Number(order.totalAmount), actor?.name ?? null, when],
+    `INSERT INTO tax_documents (restaurant_id, order_id, kind, number, fiscal_year, amount, taxable_value, gst_amount, issued_by, issued_at)
+     VALUES ($1,$2,'BILL',$3,$4,$5,$6,$7,$8,$9)`,
+    [
+      order.restaurantId, order.id, number, fy, Number(order.totalAmount),
+      // the bill's tax split (T-116); null when the caller has no GST figures for the order
+      order.gstAmount === undefined || order.gstAmount === null ? null : fromPaise(taxableBasePaise(order)),
+      order.gstAmount === undefined || order.gstAmount === null ? null : Number(order.gstAmount),
+      actor?.name ?? null, when,
+    ],
   );
   order.billNumber = number;
   order.billIssuedAt = when;
@@ -84,6 +92,8 @@ export async function issueCreditNote(
   reason: string,
   actor?: { name?: string | null },
   when = new Date(),
+  /** The taxable value and GST this credit note reverses (T-116), from taxSplitForCredit */
+  tax?: { taxableValue: number; gstAmount: number },
 ): Promise<string> {
   // An order paid before numbering existed still needs the bill it is being credited against
   if (!order.billNumber) await issueBillNumber(em, order, actor, order.settledAt ?? when);
@@ -91,8 +101,9 @@ export async function issueCreditNote(
   const fy = fiscalYearOf(when);
   const number = formatDocumentNumber('CREDIT_NOTE', prefix, fy, await nextSerial(em, order.restaurantId, 'CREDIT_NOTE', fy));
   await em.query(
-    `INSERT INTO tax_documents (restaurant_id, order_id, kind, number, fiscal_year, amount, reason, issued_by, issued_at) VALUES ($1,$2,'CREDIT_NOTE',$3,$4,$5,$6,$7,$8)`,
-    [order.restaurantId, order.id, number, fy, amount, reason.slice(0, 500), actor?.name ?? null, when],
+    `INSERT INTO tax_documents (restaurant_id, order_id, kind, number, fiscal_year, amount, taxable_value, gst_amount, reason, issued_by, issued_at)
+     VALUES ($1,$2,'CREDIT_NOTE',$3,$4,$5,$6,$7,$8,$9,$10)`,
+    [order.restaurantId, order.id, number, fy, amount, tax?.taxableValue ?? null, tax?.gstAmount ?? null, reason.slice(0, 500), actor?.name ?? null, when],
   );
   return number;
 }

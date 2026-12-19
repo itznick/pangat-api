@@ -281,3 +281,51 @@ describe('T-097: GST on the service charge and the delivery fee', () => {
     assert.deepEqual(t, { subtotal: 400, gstAmount: 23.5, serviceChargeAmount: 40, deliveryFee: 30, totalAmount: 493.5 });
   });
 });
+
+import { gstRateForBill, taxSplitForCredit, taxableBasePaise } from '../dist/orders/order-pricing.js';
+
+describe('T-117: GST rate printed on the bill', () => {
+  it('prints the stored rate when the order has one', () => {
+    assert.equal(gstRateForBill(18, 7.61, 42.3), 18);
+    assert.equal(gstRateForBill('5.00', 2.12, 42.3), 5);
+    assert.equal(gstRateForBill(0, 0, 42.3), 0);
+  });
+  it('snaps an older order to its slab instead of 17.99% or 5.01%', () => {
+    // Rs 42.30 at 18% = 7.614 -> 7.61, worked back = 17.99%; at 5% = 2.115 -> 2.12, worked back = 5.01%
+    assert.equal(gstRateForBill(null, 7.61, 42.3), 18);
+    assert.equal(gstRateForBill(undefined, 2.12, 42.3), 5);
+    assert.equal(gstRateForBill(null, 11.4, 228), 5);
+  });
+  it('does not invent a slab for a rate far from every slab', () => {
+    assert.equal(gstRateForBill(null, 10, 100), 10);
+    assert.equal(gstRateForBill(null, 0, 0), 0);
+  });
+});
+
+describe('T-116: tax split on credit notes', () => {
+  const order = { totalAmount: 239.4, gstAmount: 11.4, subtotal: 180, gstOnCharges: true };
+  it('the taxable value of a GST-on-charges bill is total less GST', () => {
+    assert.equal(taxableBasePaise(order), 22800);
+    assert.equal(taxableBasePaise({ totalAmount: 207.9, gstAmount: 9.9, subtotal: 198, gstOnCharges: false }), 19800);
+  });
+  it('a half refund reverses half the GST and half the taxable value', () => {
+    assert.deepEqual(taxSplitForCredit(order, 0, 119.7), { gstAmount: 5.7, taxableValue: 114 });
+  });
+  it('credit notes of one bill add up to the whole bill, to the paisa', () => {
+    const parts = [33.33, 33.33, 100, 72.74];
+    let before = 0; let gst = 0; let taxable = 0;
+    for (const p of parts) {
+      const s = taxSplitForCredit(order, before, p);
+      gst = Math.round((gst + s.gstAmount) * 100) / 100;
+      taxable = Math.round((taxable + s.taxableValue) * 100) / 100;
+      before = Math.round((before + p) * 100) / 100;
+    }
+    assert.equal(before, 239.4);
+    assert.equal(gst, 11.4);
+    assert.equal(taxable, 228);
+  });
+  it('an older bill reverses GST on the food only', () => {
+    const old = { totalAmount: 207.9, gstAmount: 9.9, subtotal: 198, gstOnCharges: false };
+    assert.deepEqual(taxSplitForCredit(old, 0, 207.9), { gstAmount: 9.9, taxableValue: 198 });
+  });
+});

@@ -28,6 +28,24 @@ export class ReportsService {
   constructor(private readonly dataSource: DataSource) {}
 
   /**
+   * Today's sales after refunds and today's order count for the dashboard (T-112). Every plan has a dashboard, so this is
+   * not behind Analytics: it gives the two figures the dashboard shows and nothing of the analytics report.
+   * Same money rules as summary(): cancelled orders are left out, sales are paid bills less refunds.
+   */
+  async today(restaurantId: string) {
+    const day = new Date(Date.now() + 5.5 * 3600_000).toISOString().slice(0, 10);
+    const [t] = await this.dataSource.query(
+      `SELECT COUNT(*)::int AS orders,
+              COALESCE(SUM(o.total_amount) FILTER (WHERE o.payment_status IN ('PAID','PARTIALLY_REFUNDED','REFUNDED')),0)::float AS gross_sales,
+              COALESCE(SUM(o.refund_amount),0)::float AS refunds
+         FROM orders o
+        WHERE o.restaurant_id = $1 AND (o.created_at AT TIME ZONE '${TZ}')::date = $2::date AND o.order_status <> 'CANCELLED'`,
+      [restaurantId, day],
+    );
+    return { date: day, timezone: TZ, orders: t.orders, netSales: round2(t.gross_sales - t.refunds) };
+  }
+
+  /**
    * Sales & operations summary for one outlet over [from, to] inclusive (local days, IST).
    * Money rules: "sales" = orders that are PAID/partially refunded, net of refunds; cancelled orders are excluded
    * from every figure; pending orders appear only as "outstanding".

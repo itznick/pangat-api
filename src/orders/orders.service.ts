@@ -15,7 +15,7 @@ import {
 import { getOrderingStatus, resolveOperations, upiOffered } from '../restaurants/operations.js';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, EntityManager } from 'typeorm';
-import { computeTotals, fromPaise, toPaise, verifyModifiers } from './order-pricing.js';
+import { computeTotals, fromPaise, gstRateForBill, taxSplitForCredit, toPaise, verifyModifiers } from './order-pricing.js';
 import { InsufficientStockException } from '../inventory/insufficient-stock.exception.js';
 
 import * as crypto from 'crypto';
@@ -338,6 +338,7 @@ export class OrdersService {
       gstAmount: totals.gstAmount,
       serviceChargeAmount: totals.serviceChargeAmount,
       serviceChargePercent: Number(restaurant.serviceChargePercentage ?? 0),
+      gstPercent: Number(restaurant.gstPercentage ?? 5), // the rate this bill is printed with and edits re-price with (T-117)
       gstOnCharges: true,
       totalAmount: totals.totalAmount,
       refundAmount: 0.00,
@@ -586,7 +587,8 @@ export class OrdersService {
     const gst = money(order.gstAmount);
     const cgst = money(gst / 2); // intra-state supply: the GST is split equally between CGST and SGST
     const creditNotes = await this.orderRepo.manager.query(
-      `SELECT number, amount, reason, issued_at AS "issuedAt" FROM tax_documents WHERE order_id = $1 AND kind = 'CREDIT_NOTE' ORDER BY issued_at ASC`,
+      `SELECT number, amount, reason, taxable_value AS "taxableValue", gst_amount AS "gstAmount", issued_at AS "issuedAt"
+         FROM tax_documents WHERE order_id = $1 AND kind = 'CREDIT_NOTE' ORDER BY issued_at ASC`,
       [order.id],
     );
     return {
@@ -607,13 +609,24 @@ export class OrdersService {
       /** true: service charge and delivery fee are inside the taxable value, so the bill lists them before GST */
       gstOnCharges: Boolean(order.gstOnCharges),
       taxableValue: taxable,
-      gst: { ratePercent: taxable > 0 ? Math.round((gst / taxable) * 10000) / 100 : 0, cgst, sgst: money(gst - cgst), total: gst },
+      // The configured rate the order was placed with (T-117). Older orders work it back from the rounded amounts and snap to
+      // the nearest GST slab, so an 18% bill no longer prints 17.99%.
+      gst: { ratePercent: gstRateForBill(order.gstPercent, gst, taxable), cgst, sgst: money(gst - cgst), total: gst },
       serviceCharge: money(order.serviceChargeAmount),
       deliveryFee: money(order.deliveryFee),
       total: money(order.totalAmount),
       payment: { method: order.paymentMethod, status: order.paymentStatus, settledAt: order.settledAt ?? null },
       refundedAmount: money(order.refundAmount),
-      creditNotes: creditNotes.map((c: any) => ({ number: c.number, amount: money(c.amount), reason: c.reason, issuedAt: c.issuedAt })),
+      // taxableValue and gst are null on credit notes issued before migration 026 (T-116)
+      creditNotes: creditNotes.map((c: any) => {
+        const cnGst = c.gstAmount === null || c.gstAmount === undefined ? null : money(c.gstAmount);
+        const cnCgst = cnGst === null ? null : money(cnGst / 2);
+        return {
+          number: c.number, amount: money(c.amount), reason: c.reason, issuedAt: c.issuedAt,
+          taxableValue: c.taxableValue === null || c.taxableValue === undefined ? null : money(c.taxableValue),
+          gst: cnGst === null ? null : { cgst: cnCgst, sgst: money(cnGst - (cnCgst ?? 0)), total: cnGst },
+        };
+      }),
     };
   }
 
@@ -1141,9 +1154,11 @@ export class OrdersService {
       const serviceRatePct = storedRate !== null && storedRate !== undefined
         ? Number(storedRate)
         : prevSubtotalPaise > 0 ? (prevServicePaise * 100) / prevSubtotalPaise : 0;
+      // The order's own GST rate (T-117); older orders without one use the outlet's current rate, as before
+      const gstRatePct = locked.gstPercent !== null && locked.gstPercent !== undefined ? Number(locked.gstPercent) : (restaurant?.gstPercentage ?? 5);
       const totals = computeTotals(
         subtotalPaise,
-        restaurant?.gstPercentage ?? 5,
+        gstRatePct,
         serviceRatePct,
         Math.round(Number(locked.deliveryFee || 0) * 100),
         locked.gstOnCharges === true, // an order billed before GST on charges keeps its own rule (T-097)
@@ -1306,7 +1321,9 @@ export class OrdersService {
       locked.paymentStatus = nextTotalRefunded >= Number(locked.totalAmount) ? PaymentStatus.REFUNDED : PaymentStatus.PARTIALLY_REFUNDED;
 
       // Money going back needs a credit note that refers to the original bill (CGST Rule 53), numbered in its own series
-      const creditNoteNumber = await issueCreditNote(em, locked, refundAmount, dto.reason, staffUser);
+      // The credit note records the taxable value and GST it reverses, its share of the bill (T-116)
+      const creditTax = taxSplitForCredit(locked, currentRefunded, refundAmount);
+      const creditNoteNumber = await issueCreditNote(em, locked, refundAmount, dto.reason, staffUser, undefined, creditTax);
       await em.query('UPDATE order_refunds SET credit_note_number = $1 WHERE id = $2', [creditNoteNumber, claimed[0].id]);
       const persisted = await em.getRepository(Order).save(locked);
       await this.auditService.record({

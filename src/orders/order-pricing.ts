@@ -143,3 +143,55 @@ export function computeTotals(
     totalAmount: fromPaise(subtotalPaise + gstPaise + servicePaise + deliveryFeePaise),
   };
 }
+
+/** The amounts of an order that its tax documents need. */
+export interface TaxedOrder {
+  totalAmount: number | string;
+  gstAmount?: number | string | null;
+  subtotal?: number | string | null;
+  gstOnCharges?: boolean | null;
+}
+
+/** Taxable value of a whole bill in paise: food + charges for orders under the GST-on-charges rule, the food alone before it (T-097). */
+export function taxableBasePaise(order: TaxedOrder): number {
+  const total = Math.round(Number(order.totalAmount || 0) * 100);
+  const gst = Math.round(Number(order.gstAmount || 0) * 100);
+  return order.gstOnCharges ? total - gst : Math.round(Number(order.subtotal || 0) * 100);
+}
+
+/**
+ * The taxable value and GST a credit note reverses (T-116): its share of the bill, worked out on the running total so that
+ * the credit notes of one bill always add up to the bill's own GST and taxable value, to the paisa, once it is fully refunded.
+ */
+export function taxSplitForCredit(order: TaxedOrder, refundedBefore: number, amount: number): { taxableValue: number; gstAmount: number } {
+  const totalPaise = Math.round(Number(order.totalAmount || 0) * 100);
+  if (totalPaise <= 0) return { taxableValue: 0, gstAmount: 0 };
+  const gstPaise = Math.round(Number(order.gstAmount || 0) * 100);
+  const basePaise = taxableBasePaise(order);
+  const before = Math.min(totalPaise, Math.max(0, Math.round(refundedBefore * 100)));
+  const through = Math.min(totalPaise, before + Math.max(0, Math.round(amount * 100)));
+  const share = (whole: number, upTo: number) => Math.round((whole * upTo) / totalPaise);
+  return {
+    gstAmount: fromPaise(share(gstPaise, through) - share(gstPaise, before)),
+    taxableValue: fromPaise(share(basePaise, through) - share(basePaise, before)),
+  };
+}
+
+/** GST slabs in use for restaurant and related supplies; a rate worked back from rounded amounts snaps to the nearest one. */
+const GST_SLABS = [0, 0.1, 0.25, 1, 1.5, 3, 5, 6, 7.5, 12, 18, 28, 40];
+
+/**
+ * The GST rate to print on a bill (T-117). Orders from migration 026 on carry the outlet's configured rate. Older orders work it
+ * back from the rounded GST and taxable value, which drifts (Rs 42.30 at 18% gives 17.99%), so the result snaps to the nearest
+ * slab when it is within the rounding error of a paisa; anything else is printed as worked out.
+ */
+export function gstRateForBill(storedPercent: unknown, gstRupees: number, taxableRupees: number): number {
+  if (storedPercent !== null && storedPercent !== undefined && storedPercent !== '' && Number.isFinite(Number(storedPercent))) {
+    return Math.round(Number(storedPercent) * 100) / 100;
+  }
+  if (!(taxableRupees > 0)) return 0;
+  const worked = (gstRupees / taxableRupees) * 100;
+  const tolerance = 0.5 / taxableRupees + 0.001; // half a paisa of GST, as a percentage of the taxable value
+  const nearest = GST_SLABS.reduce((a, b) => (Math.abs(b - worked) < Math.abs(a - worked) ? b : a));
+  return Math.abs(nearest - worked) <= tolerance ? nearest : Math.round(worked * 100) / 100;
+}

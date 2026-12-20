@@ -7,7 +7,7 @@ import { StaffRole } from '../common/enums/index.js';
  */
 const KITCHEN_HIDDEN = [
   'customerPhone', 'deliveryAddress', 'deliveryInstructions', 'trackingToken', 'idempotencyKey', 'deliveryFee',
-  'subtotal', 'gstAmount', 'serviceChargeAmount', 'totalAmount',
+  'subtotal', 'gstAmount', 'serviceChargeAmount', 'serviceChargePercent', 'serviceChargeIncluded', 'gstPercent', 'totalAmount',
   'paymentMethod', 'paymentStatus', 'settledAt', 'refundAmount', 'refundReason', 'refundedAt', 'refundedByStaffId',
   'billNumber', 'creditNoteNumber', 'feedback',
 ] as const;

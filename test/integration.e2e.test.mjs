@@ -339,13 +339,47 @@ describe('Order lifecycle, money and ERP links', () => {
     const o = await onboard('tax');
     await call('PATCH', `/restaurants/${o.slug}/settings`, { token: o.token, body: { gstPercentage: 0, serviceChargePercentage: 10 } });
     const [it0] = await firstItems(o.slug);
-    const r = await placeOrder(o.slug, [{ ...it0, price: 0.01, quantity: 2 }]);
+    // The service charge is optional (CCPA guidelines, 4 July 2022): off unless the guest chooses it
+    const plain = await placeOrder(o.slug, [{ ...it0, price: 0.01, quantity: 2 }]);
+    assert.equal(plain.status, 201, JSON.stringify(plain.body));
+    assert.equal(plain.data.serviceChargeAmount, 0, 'never added by default');
+    assert.equal(plain.data.serviceChargeIncluded, false);
+    const r = await placeOrder(o.slug, [{ ...it0, price: 0.01, quantity: 2 }], { addServiceCharge: true });
     assert.equal(r.status, 201, JSON.stringify(r.body));
     const real = Number((await menuOf(o.slug)).items[0].price);
     assert.equal(r.data.subtotal, real * 2);
     assert.equal(r.data.gstAmount, 0, '0% GST must stay 0 (was silently 5%)');
     assert.equal(r.data.serviceChargeAmount, Math.round(real * 2 * 10) / 100);
     assert.equal(r.data.totalAmount, r.data.subtotal + r.data.serviceChargeAmount);
+  });
+
+  it('the guest or billing staff can add or remove the optional service charge until the bill is paid', async () => {
+    const o = await onboard('svc');
+    await call('PATCH', `/restaurants/${o.slug}/settings`, { token: o.token, body: { gstPercentage: 5, serviceChargePercentage: 10 } });
+    const [it0] = await firstItems(o.slug);
+    const placed = await placeOrder(o.slug, [{ ...it0, quantity: 1 }]);
+    assert.equal(placed.status, 201, JSON.stringify(placed.body));
+    const id = placed.data.id;
+    const token = placed.data.trackingToken;
+    const sub = Number(placed.data.subtotal);
+    // the guest adds it with the tracking token
+    const added = await call('PATCH', `/orders/${id}/service-charge`, { body: { include: true, token } });
+    assert.equal(added.status, 200, JSON.stringify(added.body));
+    assert.equal(added.data.serviceChargeIncluded, true);
+    assert.equal(added.data.serviceChargeAmount, Math.round(sub * 10) / 100);
+    assert.equal(added.data.restaurantId, undefined, 'the guest gets the tracking view, not the staff record');
+    // a stranger without the token cannot
+    assert.equal((await call('PATCH', `/orders/${id}/service-charge`, { body: { include: false } })).status, 404);
+    // the owner removes it at billing; GST and total go back
+    const removed = await call('PATCH', `/orders/${id}/service-charge`, { token: o.token, body: { include: false } });
+    assert.equal(removed.status, 200, JSON.stringify(removed.body));
+    assert.equal(Number(removed.data.serviceChargeAmount), 0);
+    assert.equal(Number(removed.data.totalAmount), Number(placed.data.totalAmount));
+    const { rows } = await db.query("SELECT action FROM audit_logs WHERE entity_id=$1 AND action LIKE 'SERVICE_CHARGE_%' ORDER BY created_at", [id]);
+    assert.deepEqual(rows.map((x) => x.action), ['SERVICE_CHARGE_ADDED', 'SERVICE_CHARGE_REMOVED']);
+    // once paid the bill is fixed
+    assert.equal((await call('PATCH', `/orders/${id}/mark-paid`, { token: o.token })).status, 200);
+    assert.equal((await call('PATCH', `/orders/${id}/service-charge`, { body: { include: true, token } })).status, 400);
   });
 
   it('retrying the same idempotency key returns the original order, not an error or a duplicate', async () => {

@@ -15,7 +15,7 @@ import {
 import { getOrderingStatus, resolveOperations, upiOffered } from '../restaurants/operations.js';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, EntityManager } from 'typeorm';
-import { computeTotals, fromPaise, gstRateForBill, taxSplitForCredit, toPaise, verifyModifiers } from './order-pricing.js';
+import { appliedServiceRate, computeTotals, fromPaise, gstRateForBill, offeredServiceRate, serviceChargeIncluded, taxSplitForCredit, toPaise, verifyModifiers } from './order-pricing.js';
 import { InsufficientStockException } from '../inventory/insufficient-stock.exception.js';
 
 import * as crypto from 'crypto';
@@ -98,6 +98,7 @@ export class OrdersService {
       a: String(dto.deliveryAddress || '').trim(),
       i: String(dto.deliveryInstructions || '').trim(),
       pm: dto.paymentMethod || null,
+      sc: dto.addServiceCharge === true,
       items: (dto.items || []).map((i) => ({
         m: i.menuItemId,
         q: i.quantity,
@@ -308,7 +309,11 @@ export class OrdersService {
       }
     }
     // 0% GST is a legitimate setting (e.g. unregistered outlets): only fall back when the value is missing
-    const totals = computeTotals(subtotalPaise, restaurant.gstPercentage ?? 5, restaurant.serviceChargePercentage ?? 0, deliveryFeePaise);
+    // The service charge is optional: only on the bill when the guest chose it (CCPA guidelines, 4 July 2022; Delhi High Court,
+    // 28 March 2025). The rate is the outlet's, never the request's.
+    const offeredServicePct = Number(restaurant.serviceChargePercentage ?? 0) > 0 ? Number(restaurant.serviceChargePercentage) : 0;
+    const includeService = dto.addServiceCharge === true && offeredServicePct > 0;
+    const totals = computeTotals(subtotalPaise, restaurant.gstPercentage ?? 5, includeService ? offeredServicePct : 0, deliveryFeePaise);
 
     // High-Entropy IDs: Replace enumerable sequential/4-digit IDs with high-entropy tracking token
     const trackingToken = crypto.randomBytes(24).toString('hex');
@@ -337,7 +342,8 @@ export class OrdersService {
       subtotal: totals.subtotal,
       gstAmount: totals.gstAmount,
       serviceChargeAmount: totals.serviceChargeAmount,
-      serviceChargePercent: Number(restaurant.serviceChargePercentage ?? 0),
+      serviceChargePercent: offeredServicePct, // the rate offered, so it can be added or removed later at the same rate
+      serviceChargeIncluded: includeService,
       gstPercent: Number(restaurant.gstPercentage ?? 5), // the rate this bill is printed with and edits re-price with (T-117)
       gstOnCharges: true,
       totalAmount: totals.totalAmount,
@@ -714,6 +720,10 @@ export class OrdersService {
       subtotal: order.subtotal,
       gstAmount: order.gstAmount,
       serviceChargeAmount: order.serviceChargeAmount,
+      /** The guest chose the optional service charge; serviceChargeOffered is the rate they can add or remove while the bill is unpaid */
+      serviceChargeIncluded: serviceChargeIncluded(order),
+      serviceChargeOffered: offeredServiceRate(order, outlet?.serviceChargePercentage),
+      serviceChargeChangeable: OrdersService.serviceChargeChangeable(order),
       totalAmount: order.totalAmount,
       cancellationReason: order.cancellationReason,
       refundAmount: order.refundAmount,
@@ -1147,13 +1157,9 @@ export class OrdersService {
           throw new BadRequestException(`This delivery order would fall below the minimum of ₹${fromPaise(minPaise).toFixed(2)}. Keep more items, or change it to takeaway.`);
         }
       }
-      const prevSubtotalPaise = Math.round(Number(locked.subtotal || 0) * 100);
-      const prevServicePaise = Math.round(Number(locked.serviceChargeAmount || 0) * 100);
-      // The stored rate (T-081); older orders without one fall back to the rate implied by their amounts
-      const storedRate = locked.serviceChargePercent;
-      const serviceRatePct = storedRate !== null && storedRate !== undefined
-        ? Number(storedRate)
-        : prevSubtotalPaise > 0 ? (prevServicePaise * 100) / prevSubtotalPaise : 0;
+      // The stored rate (T-081), and only when the guest chose the service charge; older orders fall back to the rate implied by
+      // their amounts
+      const serviceRatePct = appliedServiceRate(locked, restaurant?.serviceChargePercentage);
       // The order's own GST rate (T-117); older orders without one use the outlet's current rate, as before
       const gstRatePct = locked.gstPercent !== null && locked.gstPercent !== undefined ? Number(locked.gstPercent) : (restaurant?.gstPercentage ?? 5);
       const totals = computeTotals(
@@ -1362,6 +1368,94 @@ export class OrdersService {
     const locked = await em.getRepository(Order).findOne({ where: { id }, relations: { items: true, restaurant: true } });
     if (!locked) throw new NotFoundException(`Order '${id}' not found`);
     return locked;
+  }
+
+  /** The optional service charge can be added or removed only while nothing has been paid or numbered and the order is open. */
+  static serviceChargeChangeable(o: { paymentStatus?: string | null; orderStatus?: string | null; billNumber?: string | null }): boolean {
+    return o.paymentStatus === PaymentStatus.PENDING && o.orderStatus !== OrderStatus.CANCELLED && !o.billNumber;
+  }
+
+  /** Staff roles that may add or remove the service charge at billing. The kitchen role never touches money. */
+  static readonly SERVICE_CHARGE_ROLES: string[] = [StaffRole.SUPER_OWNER, StaffRole.STORE_MANAGER, StaffRole.STEWARD, StaffRole.CASHIER];
+
+  /**
+   * Add or remove the optional service charge on an unpaid order (CCPA guidelines, 4 July 2022: it is voluntary and at the guest's
+   * discretion). Allowed for the guest holding the tracking token and for the outlet's billing staff. The server re-prices the bill:
+   * same items, the rate the order was offered, the order's own GST rate and GST rule. A paid or numbered bill never changes: a guest
+   * who paid a charge they did not want is refunded through a credit note instead.
+   */
+  async setServiceCharge(idOrToken: string, include: boolean, token?: string, user?: any): Promise<any> {
+    if (typeof include !== 'boolean') throw new BadRequestException('Say whether the service charge is included (true or false).');
+    if (user) {
+      const isPlatformAdmin = user.isPlatformAdmin === true || user.role === StaffRole.PLATFORM_SUPER_ADMIN;
+      if (isPlatformAdmin || !OrdersService.SERVICE_CHARGE_ROLES.includes(user.role)) {
+        throw new ForbiddenException('Only the outlet\'s billing staff can change the service charge on a bill.');
+      }
+    }
+    // Same access rules as reading the order: outlet staff, or the guest with the private tracking token
+    const authorised: any = await this.findOrderForCaller(idOrToken, token, user);
+    const orderId: string = authorised.id;
+    const byGuest = !user;
+
+    let changed = false;
+    let slug: string | undefined;
+    const saved = await this.dataSource.transaction(async (em) => {
+      const locked = await this.lockOrder(em, orderId);
+      slug = locked.restaurant?.slug;
+      if (!OrdersService.serviceChargeChangeable(locked)) {
+        throw new BadRequestException(
+          locked.orderStatus === OrderStatus.CANCELLED
+            ? 'This order is cancelled, so its bill cannot change.'
+            : 'This bill is already paid or numbered, so the service charge cannot change now. A manager can refund it as a credit note.',
+        );
+      }
+      if (serviceChargeIncluded(locked) === include) return locked; // already as asked: a double tap changes nothing
+
+      const outlet = locked.restaurant ?? (await em.getRepository(Restaurant).findOne({ where: { id: locked.restaurantId } }));
+      const rate = offeredServiceRate(locked, outlet?.serviceChargePercentage);
+      if (include && rate <= 0) throw new BadRequestException('This outlet has no service charge set.');
+
+      const subtotalPaise = Math.round(Number(locked.subtotal || 0) * 100);
+      const gstRatePct = locked.gstPercent !== null && locked.gstPercent !== undefined ? Number(locked.gstPercent) : (outlet?.gstPercentage ?? 5);
+      const totals = computeTotals(
+        subtotalPaise,
+        gstRatePct,
+        include ? rate : 0,
+        Math.round(Number(locked.deliveryFee || 0) * 100),
+        locked.gstOnCharges === true,
+      );
+      const before = { serviceCharge: Number(locked.serviceChargeAmount || 0), gst: Number(locked.gstAmount || 0), total: Number(locked.totalAmount || 0) };
+      locked.serviceChargeIncluded = include;
+      if (include) locked.serviceChargePercent = rate;
+      locked.serviceChargeAmount = totals.serviceChargeAmount;
+      locked.gstAmount = totals.gstAmount;
+      locked.totalAmount = totals.totalAmount;
+      const persisted = await em.getRepository(Order).save(locked);
+      await this.auditService.record({
+        restaurantId: locked.restaurantId,
+        entityType: 'ORDER',
+        entityId: locked.id,
+        action: include ? 'SERVICE_CHARGE_ADDED' : 'SERVICE_CHARGE_REMOVED',
+        staffId: user?.id ?? null,
+        staffName: byGuest ? 'Guest' : user?.name ?? null,
+        staffRole: user?.role ?? null,
+        reason: byGuest ? 'Guest changed the optional service charge' : 'Staff changed the optional service charge at the guest\'s request',
+        metadata: {
+          ratePercent: rate,
+          before,
+          after: { serviceCharge: totals.serviceChargeAmount, gst: totals.gstAmount, total: totals.totalAmount },
+        },
+      }, em);
+      changed = true;
+      return persisted;
+    });
+
+    if (changed) this.eventsGateway.emitOrderUpdated(saved.id, saved, slug);
+    if (byGuest) {
+      const online = saved.paymentStatus === PaymentStatus.PENDING && saved.restaurant ? await onlineOffered(this.dataSource, saved.restaurant) : false;
+      return this.getPublicTrackingProjection(saved, saved.restaurant, online);
+    }
+    return saved;
   }
 
   async markPaid(id: string, authorizedRestaurantId?: string, actor?: any): Promise<Order> {

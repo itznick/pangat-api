@@ -144,6 +144,13 @@ export class Order {
   @Column({ name: 'gst_percent', type: 'decimal', precision: 5, scale: 2, nullable: true, transformer: nullableDecimalTransformer })
   gstPercent: number | null;
 
+  /**
+   * The guest chose the service charge (or asked staff to add it). Never true by default: CCPA guidelines (4 July 2022), upheld by
+   * the Delhi High Court on 28 March 2025, bar adding it automatically. service_charge_percent above is the rate that was offered.
+   */
+  @Column({ name: 'service_charge_included', type: 'boolean', default: false })
+  serviceChargeIncluded: boolean;
+
   /** GST is on food + service charge + delivery fee (orders from migration 025 on). false = older bill, GST on food only (T-097). */
   @Column({ name: 'gst_on_charges', type: 'boolean', default: false })
   gstOnCharges: boolean;

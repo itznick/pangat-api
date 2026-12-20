@@ -195,3 +195,40 @@ export function gstRateForBill(storedPercent: unknown, gstRupees: number, taxabl
   const nearest = GST_SLABS.reduce((a, b) => (Math.abs(b - worked) < Math.abs(a - worked) ? b : a));
   return Math.abs(nearest - worked) <= tolerance ? nearest : Math.round(worked * 100) / 100;
 }
+
+/** The parts of an order that decide its service charge. */
+export interface ServiceChargeState {
+  serviceChargeIncluded?: boolean | null;
+  serviceChargePercent?: number | string | null;
+  serviceChargeAmount?: number | string | null;
+  subtotal?: number | string | null;
+}
+
+/**
+ * Whether an order carries the optional service charge. Orders from migration 027 on record the guest's choice. A row read without
+ * that column (an older copy, a test double) is read as migration 027 reads it: before 027 every order was charged at the rate it
+ * stored, so a stored rate or a charge above zero means included.
+ */
+export function serviceChargeIncluded(order: ServiceChargeState): boolean {
+  if (order.serviceChargeIncluded === true || order.serviceChargeIncluded === false) return order.serviceChargeIncluded;
+  return Number(order.serviceChargeAmount || 0) > 0 || Number(order.serviceChargePercent || 0) > 0;
+}
+
+/**
+ * The service charge rate an order was offered: the rate stored when it was placed (T-081), or for older orders the rate implied
+ * by their amounts, or failing both the outlet's current rate.
+ */
+export function offeredServiceRate(order: ServiceChargeState, outletRate: unknown = 0): number {
+  const stored = order.serviceChargePercent;
+  if (stored !== null && stored !== undefined && stored !== '' && Number(stored) > 0) return Number(stored);
+  const sub = Math.round(Number(order.subtotal || 0) * 100);
+  const svc = Math.round(Number(order.serviceChargeAmount || 0) * 100);
+  if (sub > 0 && svc > 0) return (svc * 100) / sub;
+  const outlet = Number(outletRate);
+  return Number.isFinite(outlet) && outlet > 0 ? outlet : 0;
+}
+
+/** The rate the bill is priced with: the offered rate when the guest chose the charge, 0 when they did not. */
+export function appliedServiceRate(order: ServiceChargeState, outletRate: unknown = 0): number {
+  return serviceChargeIncluded(order) ? offeredServiceRate(order, outletRate) : 0;
+}

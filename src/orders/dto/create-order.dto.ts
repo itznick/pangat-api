@@ -132,6 +132,14 @@ export class CreateOrderDto {
   @IsBoolean()
   consentAccepted?: boolean;
 
+  /**
+   * The guest ticked "Add the optional service charge". Off unless sent as true: a restaurant may not add it automatically or by
+   * default (CCPA guidelines, 4 July 2022). The rate always comes from the outlet's settings, never from the request.
+   */
+  @IsOptional()
+  @IsBoolean()
+  addServiceCharge?: boolean;
+
   @IsArray()
   @ArrayMinSize(1)
   @ArrayMaxSize(60)

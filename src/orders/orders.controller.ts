@@ -19,6 +19,7 @@ import { RegressOrderStatusDto } from './dto/regress-order-status.dto.js';
 import { CancelOrderDto } from './dto/cancel-order.dto.js';
 import { EditOrderItemsDto } from './dto/edit-order-items.dto.js';
 import { ProcessRefundDto } from './dto/process-refund.dto.js';
+import { SetServiceChargeDto } from './dto/set-service-charge.dto.js';
 import { IdempotencyGuard } from '../common/guards/idempotency.guard.js';
 import { isKitchenOnly, redactForKitchen, redactOrdersFor } from './order-redaction.js';
 import { withMessage } from '../common/interceptors/response.interceptor.js';
@@ -155,6 +156,23 @@ export class OrdersController {
   ) {
     const updated = await this.ordersService.editItems(id, dto, req?.user?.restaurantId, req?.user);
     return withMessage(updated, 'Order items and pricing updated successfully');
+  }
+
+  /**
+   * Add or remove the optional service charge while the bill is unpaid: the guest with the tracking token, or the outlet's billing staff
+   * (owner, manager, steward, cashier). The server re-prices the bill.
+   */
+  @Patch(':id/service-charge')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @UseGuards(OptionalJwtAuthGuard)
+  async setServiceCharge(
+    @Param('id') id: string,
+    @Body() dto: SetServiceChargeDto,
+    @Query('token') queryToken?: string,
+    @Req() req?: any,
+  ) {
+    const updated = await this.ordersService.setServiceCharge(id, dto?.include as boolean, dto?.token || queryToken, req?.user);
+    return withMessage(updated, dto?.include ? 'Service charge added' : 'Service charge removed');
   }
 
   /** Settle counter payment: Allowed for Cashiers, Stewards, Managers, Owners */

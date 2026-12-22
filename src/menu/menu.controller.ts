@@ -24,17 +24,23 @@ import { FeatureGuard, RequireFeature } from '../common/guards/feature.guard.js'
 import { UuidInputGuard } from '../common/guards/uuid-input.guard.js';
 import { Roles } from '../common/decorators/roles.decorator.js';
 import { StaffRole } from '../common/enums/index.js';
+import { matchTable } from '../tables/table-lookup.js';
 import { publicMenuCache } from '../common/cache/ttl-cache.js';
 
 @Controller('menu')
 export class MenuController {
   constructor(private readonly menuService: MenuService) {}
 
-  /** Public endpoint for diners scanning QR codes */
+  /**
+   * Public endpoint for diners scanning QR codes. With ?table=, `tableNumber` is the outlet's own name for that table, or null when it
+   * has no such table, so the guest hears about a wrong QR code before choosing food. The outlet's table list itself is never sent.
+   */
   @Get('public/:restaurantSlug')
-  async getPublicMenu(@Param('restaurantSlug') restaurantSlug: string) {
+  async getPublicMenu(@Param('restaurantSlug') restaurantSlug: string, @Query('table') table?: string) {
     // 3 s cache + coalescing: a burst of QR scans costs one database read. Any write clears it (see main.ts).
-    const data = await publicMenuCache.wrap(restaurantSlug, () => this.menuService.getPublicMenu(restaurantSlug));
+    const cached = await publicMenuCache.wrap(restaurantSlug, () => this.menuService.getPublicMenu(restaurantSlug));
+    const { tables, ...menu } = cached as Awaited<ReturnType<MenuService['getPublicMenu']>>;
+    const data = table ? { ...menu, tableNumber: matchTable(tables, table)?.tableNumber ?? null } : menu;
     return withMessage(data, 'Public menu retrieved successfully');
   }
 

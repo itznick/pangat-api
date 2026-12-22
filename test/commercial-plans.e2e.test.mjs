@@ -194,7 +194,8 @@ describe('Trial', () => {
     await new Promise((r) => setTimeout(r, 21_000)); // the access decision is cached for 20 s
     assert.equal((await entitlements(o)).subscription.status, 'GRACE_PERIOD');
     assert.equal((await placeOrder(o.slug, item)).status, 201, 'inside the 7-day grace the restaurant keeps working');
-    await db.query("UPDATE organization_subscriptions SET current_period_end = now() - interval '9 days', trial_ends_at = now() - interval '9 days' WHERE organization_id = $1", [o.orgId]);
+    // the hourly sweep may already have stored a grace end for the first date, so move that too
+    await db.query("UPDATE organization_subscriptions SET current_period_end = now() - interval '9 days', trial_ends_at = now() - interval '9 days', grace_period_ends_at = now() - interval '2 days' WHERE organization_id = $1", [o.orgId]);
     await new Promise((r) => setTimeout(r, 21_000));
     assert.equal((await placeOrder(o.slug, item)).status, 400, 'after grace guest ordering is closed');
     assert.equal((await call('GET', `/orders?restaurantSlug=${o.slug}`, { token: o.token })).status, 200, 'reading still works');

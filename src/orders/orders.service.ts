@@ -24,6 +24,7 @@ import { decideFeature, getOrgAccess } from '../subscriptions/subscription-acces
 import { Order } from './entities/order.entity.js';
 import { OrderItem, SelectedModifierSnapshot } from './entities/order-item.entity.js';
 import { Restaurant } from '../restaurants/entities/restaurant.entity.js';
+import { matchTable } from '../tables/table-lookup.js';
 import { Table } from '../tables/entities/table.entity.js';
 import { MenuItem } from '../menu/entities/menu-item.entity.js';
 import { Modifier } from '../menu/entities/modifier.entity.js';
@@ -206,52 +207,9 @@ export class OrdersService {
         throw new BadRequestException('Table number is required for dine-in orders');
       }
       const rawTable = dto.tableNumber.trim().toUpperCase();
-      const numOnly = rawTable.replace(/\D/g, '');
-      const padded = numOnly ? `T${numOnly.padStart(2, '0')}` : rawTable;
-
-      table = await this.tableRepo.findOne({
-        where: {
-          restaurantId: restaurant.id,
-          tableNumber: rawTable,
-        },
-      });
-
-      if (!table && padded !== rawTable) {
-        table = await this.tableRepo.findOne({
-          where: {
-            restaurantId: restaurant.id,
-            tableNumber: padded,
-          },
-        });
-      }
-
-      if (!table && numOnly) {
-        table = await this.tableRepo.findOne({
-          where: {
-            restaurantId: restaurant.id,
-            tableNumber: numOnly,
-          },
-        });
-      }
-
-      if (!table) {
-        const allTables = await this.tableRepo.find({ where: { restaurantId: restaurant.id } });
-        table = allTables.find((t) => {
-          const sA = t.tableNumber.trim().toUpperCase();
-          const sB = rawTable;
-          if (sA === sB) return true;
-          const nA = sA.replace(/\D/g, '');
-          const nB = sB.replace(/\D/g, '');
-          if (nA && nB && Number(nA) === Number(nB)) {
-            const pA = sA.replace(/\d/g, '');
-            const pB = sB.replace(/\d/g, '');
-            const normA = (!pA || pA === 'T') ? 'T' : pA;
-            const normB = (!pB || pB === 'T') ? 'T' : pB;
-            return normA === normB;
-          }
-          return false;
-        }) || null;
-      }
+      table = await this.tableRepo.findOne({ where: { restaurantId: restaurant.id, tableNumber: rawTable } });
+      // Not written exactly as stored ("5" for "T05"): compare against the outlet's own tables, section letter included
+      if (!table) table = matchTable(await this.tableRepo.find({ where: { restaurantId: restaurant.id } }), rawTable);
 
       if (!table) {
         throw new BadRequestException(`Table '${dto.tableNumber}' does not exist in restaurant '${restaurant.name}'`);

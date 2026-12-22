@@ -9,6 +9,7 @@ import { MenuItem } from './entities/menu-item.entity.js';
 import { MenuCategory } from './entities/menu-category.entity.js';
 import { Modifier } from './entities/modifier.entity.js';
 import { ModifierType } from '../common/enums/index.js';
+import { Table } from '../tables/entities/table.entity.js';
 import { Restaurant } from '../restaurants/entities/restaurant.entity.js';
 import { CreateItemDto, ImportMenuDto, UpdateItemDto } from './dto/create-item.dto.js';
 import { DEFAULT_CATEGORY, normKey, parseMenuCsv } from './menu-import.js';
@@ -69,8 +70,12 @@ export class MenuService {
       order: { name: 'ASC' },
     });
 
+    const tables = await this.restaurantRepo.manager.getRepository(Table).find({ where: { restaurantId: restaurant.id }, select: { id: true, tableNumber: true } });
+
     const onlineOn = this.dataSource ? await onlineOffered(this.dataSource, restaurant) : false;
     return {
+      /** For the controller's table check only: it is taken out before the answer leaves the API */
+      tables,
       restaurant: {
         id: restaurant.id,
         name: restaurant.name,

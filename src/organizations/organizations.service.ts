@@ -34,6 +34,9 @@ export class OrganizationsService {
 
   async listOutlets(user: any, requestedOrgId?: string): Promise<Restaurant[]> {
     if (user.role === 'PLATFORM_SUPER_ADMIN' || user.role === StaffRole.PLATFORM_SUPER_ADMIN) {
+      if (!canListOutlets(user.platformPermissions)) {
+        throw new ForbiddenException('Access denied: your platform role cannot view restaurants.');
+      }
       if (requestedOrgId) {
         return this.restaurantRepo.find({
           where: { organizationId: requestedOrgId },

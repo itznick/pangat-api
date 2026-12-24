@@ -41,7 +41,7 @@ import { renderEmail } from '../common/services/email-template.js';
 import { decideFeature, ensureTrial, featureError, getOrgAccess, resolveTrialPlan, subscriptionBlockedError } from '../subscriptions/subscription-access.js';
 import { assertInitialTablesFit, assertSeatsFit, isSystemAccountEmail, resolveInitialTables } from '../subscriptions/capacity.js';
 import { recordLoginEvent, LoginMeta } from '../platform/login-events.js';
-import { resolvePlatformPermissions } from '../platform/permissions.js';
+import { canListOutlets, resolvePlatformPermissions } from '../platform/permissions.js';
 import { accountBlockedError, getOrgLifecycle, maintenanceError } from '../platform/org-status.js';
 import { getSetting, isMaintenanceActive } from '../platform/settings.service.js';
 import { isUuidShaped, UUID_SLUG_MESSAGE } from '../common/security/outlet-slug.js';
@@ -325,7 +325,8 @@ export class AuthService {
       staff.role === StaffRole.PLATFORM_SUPER_ADMIN || staff.isPlatformAdmin,
     );
 
-    if (isPlatformAdmin) {
+    // Only roles that may see restaurants get the list (outlet rows carry UPI IDs, phone numbers and emails)
+    if (isPlatformAdmin && canListOutlets(resolvePlatformPermissions(staff.platformRole, staff.platformPermissions))) {
       outlets = await this.dataSource.getRepository(Restaurant).find({
         order: { createdAt: 'ASC' },
       });

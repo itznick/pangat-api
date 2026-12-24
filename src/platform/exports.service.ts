@@ -43,13 +43,13 @@ export class ExportsService {
       rows = (await this.finance.transactions(filters, true)).items;
       columns = ['invoice_number', 'status', 'organization_name', 'plan_name', 'gateway', 'payment_method', 'razorpay_payment_id', 'base_amount', 'tax_amount', 'total_amount', 'refunded_amount', 'failure_reason', 'paid_at', 'created_at'].map((k) => ({ key: k, label: k }));
     } else if (kind === 'subscriptions') {
-      rows = (await this.subs.list({ ...filters, limit: 100000 } as any)).items as any;
+      rows = (await this.subs.list(filters as any, true)).items as any;
       columns = ['organization_name', 'owner_email', 'plan_name', 'effective_status', 'source', 'current_period_start', 'current_period_end', 'days_left', 'cancel_at_period_end', 'last_paid_at'].map((k) => ({ key: k, label: k }));
     } else if (kind === 'restaurants') {
-      rows = (await this.restaurants.list({ ...filters, limit: 100000 } as any)).items as any;
+      rows = (await this.restaurants.list(filters as any, true)).items as any;
       columns = ['name', 'status', 'verification_status', 'owner_name', 'owner_email', 'outlets', 'users', 'orders', 'orders_30d', 'gmv', 'plan_name', 'subscription_status', 'current_period_end', 'created_at'].map((k) => ({ key: k, label: k }));
     } else if (kind === 'users') {
-      rows = (await this.users.list({ ...filters, limit: 100000 } as any)).items as any;
+      rows = (await this.users.list(filters as any, true)).items as any;
       columns = ['name', 'email', 'role', 'organization_name', 'outlet_name', 'is_active', 'last_login_at', 'created_at'].map((k) => ({ key: k, label: k }));
     } else if (kind === 'audit') {
       rows = await this.audit.exportRows(filters as any);

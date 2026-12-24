@@ -39,8 +39,8 @@ import { PrivacyModule } from './privacy/privacy.module.js';
           limit: 120,
         },
       ],
-      // Only for automated test runs against a throwaway database; never set in production
-      skipIf: () => process.env.THROTTLE_DISABLED === 'true',
+      // Only for automated test runs against a throwaway database; ignored in production, so a copied env file cannot switch rate limits off
+      skipIf: () => process.env.THROTTLE_DISABLED === 'true' && process.env.NODE_ENV !== 'production',
     }),
 
     // PostgreSQL connection via Neon

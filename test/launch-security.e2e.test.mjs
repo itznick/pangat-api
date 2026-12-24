@@ -93,6 +93,32 @@ describe('bad input gets an answer, not "Internal server error"', () => {
   })
 })
 
+describe('erasure of a guest\'s details', () => {
+  it('also removes what they typed as dish notes, on request and in the retention sweep; other guests and amounts are untouched', async () => {
+    const { accessToken: token } = await platformAdmin(null), o = await owner()
+    const item = (await db.query('SELECT id FROM menu_items WHERE restaurant_id = $1 LIMIT 1', [o.outlet.id])).rows[0].id
+    const phone = () => `98${crypto.randomInt(1e7, 9e7)}`
+    const order = async (customerPhone) => {
+      const r = await fetch(`${API}/orders`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-idempotency-key': uid() + uid() }, body: JSON.stringify({ restaurantSlug: o.outlet.slug, orderType: 'TAKEAWAY', paymentMethod: 'PAY_AT_COUNTER', customerName: 'Asha', customerPhone, consentAccepted: true, items: [{ menuItemId: item, quantity: 1, notes: `Call Asha on ${customerPhone}` }] }) })
+      assert.equal(r.status, 201, await r.clone().text())
+      return (await r.json()).data.id
+    }
+    const read = async (id) => (await db.query('SELECT o.customer_phone, o.total_amount, i.notes FROM orders o JOIN order_items i ON i.order_id = o.id WHERE o.id = $1', [id])).rows[0]
+    const p = phone(), asked = await order(p), old = await order(phone()), other = await order(phone())
+    const before = await read(asked)
+    const r = await call('POST', '/admin/privacy/erase', { token, body: { phone: p } })
+    assert.equal(r.status, 200, r.message); assert.equal(r.data.ordersAnonymised, 1)
+    assert.deepEqual(await read(asked), { customer_phone: null, total_amount: before.total_amount, notes: null })
+    await db.query("UPDATE orders SET order_status = 'COMPLETED', created_at = now() - interval '13 months' WHERE id = $1", [old])
+    const { runPrivacyRetention } = await import('../dist/privacy/retention.js')
+    // same result shape as TypeORM's DataSource.query for a write: [rows, count]
+    const swept = await runPrivacyRetention({ query: async (sql, params) => { const x = await db.query(sql, params); return [x.rows, x.rowCount] } })
+    assert.ok(swept.ordersAnonymised >= 1)
+    assert.equal((await read(old)).notes, null)
+    assert.match((await read(other)).notes, /Asha/)
+  })
+})
+
 describe('platform administrators', () => {
   it('outlet records (UPI IDs, phones, emails) go only to roles that may see restaurants', async () => {
     const limited = await platformAdmin(['leads.manage'])

@@ -2,7 +2,7 @@ import { DataSource } from 'typeorm';
 import { getSetting } from '../platform/settings.service.js';
 
 /**
- * Scheduled sweep: contact details on old FINISHED orders, and old demo requests.
+ * Scheduled sweep: contact details and free-text dish notes on old FINISHED orders, and old demo requests.
  * Amounts, items, tax and payment fields stay: they are the business's financial record. Personal details are not needed for that.
  */
 export async function runPrivacyRetention(ds: DataSource): Promise<{ ordersAnonymised: number; leadsDeleted: number }> {
@@ -11,10 +11,13 @@ export async function runPrivacyRetention(ds: DataSource): Promise<{ ordersAnony
   const ordersAnonymised =
     months > 0
       ? ((await ds.query(
-          `UPDATE orders SET customer_name = NULL, customer_phone = NULL, delivery_address = NULL, delivery_instructions = NULL,
+          `WITH old AS (
+             SELECT id FROM orders WHERE created_at < now() - ($1 || ' months')::interval AND order_status IN ('COMPLETED','CANCELLED')
+               AND (customer_phone IS NOT NULL OR customer_name IS NOT NULL OR delivery_address IS NOT NULL)),
+           item_notes AS (UPDATE order_items SET notes = NULL WHERE notes IS NOT NULL AND order_id IN (SELECT id FROM old))
+           UPDATE orders SET customer_name = NULL, customer_phone = NULL, delivery_address = NULL, delivery_instructions = NULL,
              feedback = CASE WHEN feedback IS NULL THEN NULL ELSE feedback - 'comment' END
-           WHERE created_at < now() - ($1 || ' months')::interval AND order_status IN ('COMPLETED','CANCELLED')
-             AND (customer_phone IS NOT NULL OR customer_name IS NOT NULL OR delivery_address IS NOT NULL)`,
+           WHERE id IN (SELECT id FROM old)`,
           [String(months)],
         ))[1] as number)
       : 0;

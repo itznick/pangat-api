@@ -272,6 +272,14 @@ export class OrdersService {
     const offeredServicePct = Number(restaurant.serviceChargePercentage ?? 0) > 0 ? Number(restaurant.serviceChargePercentage) : 0;
     const includeService = dto.addServiceCharge === true && offeredServicePct > 0;
     const totals = computeTotals(subtotalPaise, restaurant.gstPercentage ?? 5, includeService ? offeredServicePct : 0, deliveryFeePaise);
+    // The menu got dearer while the dish sat in the guest's cart: ask again instead of charging more than the screen said.
+    // A cheaper bill, or a rounding difference under a rupee, goes through.
+    if (dto.expectedTotal !== undefined && totals.totalAmount - dto.expectedTotal >= 1) {
+      throw new ConflictException({
+        message: `Prices have changed since you opened the menu. The total is now ₹${totals.totalAmount.toFixed(2)}. Please check your order and place it again.`,
+        code: 'PRICE_CHANGED',
+      });
+    }
 
     // High-Entropy IDs: Replace enumerable sequential/4-digit IDs with high-entropy tracking token
     const trackingToken = crypto.randomBytes(24).toString('hex');

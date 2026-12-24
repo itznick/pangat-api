@@ -140,6 +140,16 @@ export class CreateOrderDto {
   @IsBoolean()
   addServiceCharge?: boolean;
 
+  /**
+   * The total the guest was shown, in rupees. Never used for pricing: when the bill would come out higher (a price or tax changed
+   * while the dish sat in the cart) the order is refused, so nobody is charged more than they agreed to.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  expectedTotal?: number;
+
   @IsArray()
   @ArrayMinSize(1)
   @ArrayMaxSize(60)

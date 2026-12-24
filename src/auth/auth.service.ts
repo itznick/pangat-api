@@ -966,7 +966,7 @@ export class AuthService {
 
       // Build reset URL strictly from validated environment configuration (preventing Host header poisoning)
       const frontendBaseUrl =
-        this.configService.get<string>('FRONTEND_URL')?.split(',')[0]?.trim() ||
+        this.configService.get<string>('FRONTEND_URL')?.split(',')[0]?.trim().replace(/\/+$/, '') ||
         'https://layerform.in';
       const resetUrl = `${frontendBaseUrl}/login?resetToken=${rawToken}`;
 

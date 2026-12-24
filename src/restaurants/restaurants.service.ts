@@ -21,6 +21,7 @@ import { AuditService } from '../audit/audit.service.js';
 import { EntitlementService } from '../subscriptions/entitlement.service.js';
 import { isSystemAccountEmail, loadCapacityContext, reserveStaffSeat } from '../subscriptions/capacity.js';
 import { BCRYPT_COST } from '../common/security/passwords.js';
+import { isUuidShaped } from '../common/security/outlet-slug.js';
 import { assertPasswordAllowed } from '../common/security/password-policy.js';
 import { EmailDeliveryService } from '../common/services/email-delivery.service.js';
 import { renderEmail } from '../common/services/email-template.js';
@@ -54,18 +55,15 @@ export class RestaurantsService {
     const clean = identifier.trim();
     const cleanLower = clean.toLowerCase();
     
-    // Check if identifier is a UUID
-    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean);
-
-    const restaurant = isUuid
-      ? await this.restaurantRepo.findOne({
-          where: [{ id: clean }, { slug: cleanLower }],
-          relations: { tables: true },
-        })
-      : await this.restaurantRepo.findOne({
-          where: [{ slug: cleanLower }, { slug: clean }],
-          relations: { tables: true },
-        });
+    // The slug always wins, exactly as in TenantGuard, which authorises :slug by slug only. Matching "ID or slug" in one query let an outlet
+    // whose slug was another restaurant's ID pass the guard as itself and then act on that other restaurant.
+    let restaurant = await this.restaurantRepo.findOne({
+      where: [{ slug: cleanLower }, { slug: clean }],
+      relations: { tables: true },
+    });
+    if (!restaurant && isUuidShaped(clean)) {
+      restaurant = await this.restaurantRepo.findOne({ where: { id: clean }, relations: { tables: true } });
+    }
 
     if (!restaurant) {
       throw new NotFoundException(`Restaurant '${identifier}' not found`);

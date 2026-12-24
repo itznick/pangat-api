@@ -15,6 +15,8 @@ import { EntitlementService } from '../subscriptions/entitlement.service.js';
 import { decideFeature, featureError } from '../subscriptions/subscription-access.js';
 import { assertInitialTablesFit, loadCapacityContext, reserveOutletCapacity, resolveInitialTables } from '../subscriptions/capacity.js';
 import { AuditService } from '../audit/audit.service.js';
+import { canListOutlets } from '../platform/permissions.js';
+import { isUuidShaped, UUID_SLUG_MESSAGE } from '../common/security/outlet-slug.js';
 
 @Injectable()
 export class OrganizationsService {
@@ -84,6 +86,8 @@ export class OrganizationsService {
     // Check slug collision
     const existing = await this.restaurantRepo.findOne({
       where: { slug: dto.slug },
+    if (isUuidShaped(dto.slug)) throw new BadRequestException(UUID_SLUG_MESSAGE);
+
     });
     if (existing) {
       throw new BadRequestException(

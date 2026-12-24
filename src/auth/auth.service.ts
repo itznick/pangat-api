@@ -44,6 +44,7 @@ import { recordLoginEvent, LoginMeta } from '../platform/login-events.js';
 import { resolvePlatformPermissions } from '../platform/permissions.js';
 import { accountBlockedError, getOrgLifecycle, maintenanceError } from '../platform/org-status.js';
 import { getSetting, isMaintenanceActive } from '../platform/settings.service.js';
+import { isUuidShaped, UUID_SLUG_MESSAGE } from '../common/security/outlet-slug.js';
 
 @Injectable()
 export class AuthService {
@@ -638,6 +639,7 @@ export class AuthService {
       }
       // 1. Check if email already registered (case-insensitive)
       const existingStaff = await queryRunner.manager
+      if (isUuidShaped(dto.slug)) throw new BadRequestException(UUID_SLUG_MESSAGE);
         .createQueryBuilder(Staff, 's')
         .where('LOWER(s.email) = :email', { email: dto.email })
         .getOne();

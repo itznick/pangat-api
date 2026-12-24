@@ -422,8 +422,9 @@ export class AuthService {
    *  - repeated failures from one client, or against one outlet, are locked out.
    */
   async kdsPinLogin(dto: { pinCode: string; outletSlug?: string; station?: string }, clientIp = 'unknown') {
-    const cleanPin = (dto.pinCode || '').trim();
-    const cleanSlug = (dto.outletSlug || '').trim().toLowerCase();
+    // This route's body is not a validated DTO class: a number, an object or no body at all must be refused below, not crash here
+    const cleanPin = typeof dto?.pinCode === 'string' ? dto.pinCode.trim() : '';
+    const cleanSlug = typeof dto?.outletSlug === 'string' ? dto.outletSlug.trim().toLowerCase() : '';
 
     if (!/^\d{4,6}$/.test(cleanPin)) {
       throw new BadRequestException('Enter your 4 to 6 digit station PIN');
@@ -545,8 +546,8 @@ export class AuthService {
     const staff = await this.staffRepo.findOne({ where: { id: userId } });
     if (!staff) throw new UnauthorizedException('User account no longer exists');
     const before = { name: staff.name, phoneSet: Boolean(staff.phone) };
-    if (dto.name !== undefined) staff.name = dto.name.trim().slice(0, 120) || staff.name;
-    if (dto.phone !== undefined) staff.phone = dto.phone.trim().slice(0, 30) || null;
+    if (dto.name != null) staff.name = dto.name.trim().slice(0, 120) || staff.name;
+    if (dto.phone !== undefined) staff.phone = dto.phone?.trim().slice(0, 30) || null;
     await this.staffRepo.manager.transaction(async (em) => {
       await em.getRepository(Staff).save(staff);
       await this.auditAccount(staff, 'PROFILE_UPDATED', 'Updated their name or phone number', { before, after: { name: staff.name, phoneSet: Boolean(staff.phone) } }, em);
@@ -638,9 +639,9 @@ export class AuthService {
       if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(dto.slug)) {
         throw new BadRequestException('Outlet slug may only contain lowercase letters, numbers and hyphens');
       }
+      if (isUuidShaped(dto.slug)) throw new BadRequestException(UUID_SLUG_MESSAGE);
       // 1. Check if email already registered (case-insensitive)
       const existingStaff = await queryRunner.manager
-      if (isUuidShaped(dto.slug)) throw new BadRequestException(UUID_SLUG_MESSAGE);
         .createQueryBuilder(Staff, 's')
         .where('LOWER(s.email) = :email', { email: dto.email })
         .getOne();

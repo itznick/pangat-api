@@ -86,11 +86,11 @@ export class OrganizationsService {
       );
     }
 
+    if (isUuidShaped(dto.slug)) throw new BadRequestException(UUID_SLUG_MESSAGE);
+
     // Check slug collision
     const existing = await this.restaurantRepo.findOne({
       where: { slug: dto.slug },
-    if (isUuidShaped(dto.slug)) throw new BadRequestException(UUID_SLUG_MESSAGE);
-
     });
     if (existing) {
       throw new BadRequestException(

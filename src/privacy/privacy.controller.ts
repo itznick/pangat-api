@@ -6,7 +6,7 @@ import { PlatformAdminGuard, RequirePermission } from '../platform/guards.js';
 import { actorOf } from '../platform/audit.service.js';
 import { clientMeta } from '../platform/login-events.js';
 import { PrivacyService } from './privacy.service.js';
-import { CreatePrivacyRequestDto, PhoneDto, UpdatePrivacyRequestDto } from './privacy.dto.js';
+import { CreatePrivacyRequestDto, ErasePhoneDto, PhoneDto, UpdatePrivacyRequestDto } from './privacy.dto.js';
 
 /** Anyone (a diner, a restaurant visitor) can ask about their own data. No sign-in is needed. */
 @Controller('privacy')
@@ -48,7 +48,7 @@ export class PrivacyAdminController {
   }
 
   @Post('erase') @HttpCode(200) @RequirePermission('privacy.manage')
-  async erase(@Body() dto: PhoneDto & { requestReference?: string }, @Req() req: any) {
+  async erase(@Body() dto: ErasePhoneDto, @Req() req: any) {
     return withMessage(await this.privacy.anonymise(dto.phone, actorOf(req), dto.requestReference), 'Personal details erased');
   }
 }

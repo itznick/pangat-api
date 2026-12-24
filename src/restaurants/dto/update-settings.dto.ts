@@ -3,6 +3,7 @@ import {
   ValidateIf,
   IsBoolean,
   IsInt,
+  IsNotEmpty,
   IsNumber,
   IsOptional,
   IsString,
@@ -70,11 +71,13 @@ export class OperationsDto {
 export class UpdateSettingsDto {
   @IsOptional()
   @IsString()
+  @IsNotEmpty()
   @MaxLength(120)
   name?: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(140)
   branchArea?: string;
 
   @IsOptional()
@@ -84,10 +87,12 @@ export class UpdateSettingsDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(30)
   phone?: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(180)
   email?: string;
 
   @IsOptional()
@@ -105,6 +110,7 @@ export class UpdateSettingsDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(10)
   hsnSac?: string;
 
   @IsOptional()

@@ -293,6 +293,11 @@ export class RestaurantsService {
       throw new ForbiddenException('Only the owner can change the UPI ID, GST details or service charge. Ask your owner to update it.');
     }
 
+    // `null` passes @IsOptional, but these columns always hold a value (a null UPI ID was even saved as the text "null")
+    for (const key of ['name', 'upiVpa', 'hsnSac', 'gstPercentage', 'serviceChargePercentage', 'isVegOnly', 'kdsNewOrderAlert', 'orderReadyChime', 'outOfStockNotification', 'autoDeductInventory'] as const) {
+      if (dto[key] === null) throw new BadRequestException(`${key} cannot be empty`);
+    }
+
     const { operations: operationsDto, ...rest } = dto;
     Object.assign(restaurant, rest);
     // A different UPI ID is a different destination for guests' money: the owner's confirmation never carries over to it
@@ -452,24 +457,25 @@ export class RestaurantsService {
     if (staff.id === actor?.id && dto.isActive === false) {
       throw new BadRequestException('You cannot deactivate your own account');
     }
-    if (dto.name !== undefined) staff.name = dto.name.trim();
-    if (dto.phone !== undefined) staff.phone = dto.phone.trim() || null;
-    if (dto.role !== undefined) staff.role = dto.role;
-    if (dto.isActive !== undefined) {
+    // `null` passes @IsOptional: it clears the phone number and means "not changed" for the rest
+    if (dto.name != null) staff.name = dto.name.trim() || staff.name;
+    if (dto.phone !== undefined) staff.phone = dto.phone?.trim() || null;
+    if (dto.role != null) staff.role = dto.role;
+    if (dto.isActive != null) {
       // re-activation takes a seat again (checked below, under the outlet lock, in the same transaction as the save)
       reactivating = dto.isActive && staff.isActive === false && !isSystemAccountEmail(staff.email);
       staff.isActive = dto.isActive;
     }
     const roleChanged = before.role !== staff.role;
     const deactivated = before.isActive !== false && staff.isActive === false;
+    // Old tokens stay dead even if the account is switched on again later (same as the platform console's deactivation)
+    if (deactivated) staff.passwordChangedAt = new Date();
     const outletForSeat = reactivating ? await this.ownedOutlet(restaurantId) : null;
     const capacity = outletForSeat ? await loadCapacityContext(this.staffRepo.manager.connection, outletForSeat.organizationId) : null;
     const saved = await this.staffRepo.manager.transaction(async (em) => {
       if (reactivating && outletForSeat) await reserveStaffSeat(em, restaurantId, capacity, 1, null, 'staff-reactivation');
       const persisted = await em.getRepository(Staff).save(staff);
       const after = { name: persisted.name, phone: persisted.phone, role: persisted.role, isActive: persisted.isActive };
-    // Old tokens stay dead even if the account is switched on again later (same as the platform console's deactivation)
-    if (deactivated) staff.passwordChangedAt = new Date();
       await this.audit(restaurantId, 'STAFF', staffId, roleChanged ? 'STAFF_ROLE_CHANGED' : deactivated ? 'STAFF_DEACTIVATED' : 'STAFF_UPDATED', actor, { target: persisted.email, before, after }, em, persisted.organizationId);
       return persisted;
     });

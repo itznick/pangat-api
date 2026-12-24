@@ -6,6 +6,7 @@ import {
   ForbiddenException,
   Optional,
 } from '@nestjs/common';
+import { geofenceProblem, publicGeofence } from './geofence.js';
 import { isValidVpaShape, resolveOperations, upiOffered } from './operations.js';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EntityManager, Repository } from 'typeorm';
@@ -316,7 +317,10 @@ export class RestaurantsService {
         orderTypes: { ...current.orderTypes, ...(operations.orderTypes ?? {}) },
         payments: { ...current.payments, ...(operations.payments ?? {}) },
         delivery: { ...current.delivery, ...(operations.delivery ? definedOnly(operations.delivery) : {}) },
+        geofence: { ...current.geofence, ...(operations.geofence ?? {}) },
       } as typeof current;
+      const problem = geofenceProblem(resolveOperations(restaurant.operations).geofence);
+      if (problem) throw new BadRequestException(problem);
     }
     const saved = await this.restaurantRepo.manager.transaction(async (em) => {
       const persisted = await em.getRepository(Restaurant).save(restaurant);
@@ -326,6 +330,8 @@ export class RestaurantsService {
         after: { gst: persisted.gstPercentage, service: persisted.serviceChargePercentage, upi: persisted.upiVpa },
         // the steward-settle switch is a separation-of-duties control: always show its before/after
         stewardCanSettle: operations && 'stewardCanSettle' in operations ? { from: resolveOperations(beforeOps).stewardCanSettle, to: resolveOperations(persisted.operations).stewardCanSettle } : undefined,
+        // who opened or moved the ordering area matters when fake orders are investigated
+        geofence: operations?.geofence ? { from: resolveOperations(beforeOps).geofence, to: resolveOperations(persisted.operations).geofence } : undefined,
       }, em);
       return persisted;
     });
@@ -354,7 +360,7 @@ export class RestaurantsService {
       // guest-facing rules only; staff rules such as who may settle a bill stay internal (T-018)
       operations: (() => {
         const o = resolveOperations(r.operations);
-        return { acceptingOrders: o.acceptingOrders, pausedMessage: o.pausedMessage, enforceHours: o.enforceHours, hours: o.hours, orderTypes: o.orderTypes, avgPrepMinutes: o.avgPrepMinutes, delivery: o.delivery };
+        return { acceptingOrders: o.acceptingOrders, pausedMessage: o.pausedMessage, enforceHours: o.enforceHours, hours: o.hours, orderTypes: o.orderTypes, avgPrepMinutes: o.avgPrepMinutes, delivery: o.delivery, geofence: publicGeofence(o.geofence) };
       })(),
       tables: (r.tables || []).map((t) => ({ id: t.id, tableNumber: t.tableNumber, status: t.status })),
     };
@@ -597,6 +603,7 @@ export class RestaurantsService {
       { key: 'staff', label: 'Staff added', required: false, source: 'MANUAL', status: staff >= 1 || manual('soloStaffConfirmed') ? 'DONE' : 'TODO', hint: staff >= 1 ? `${staff} staff account${staff === 1 ? '' : 's'}.` : 'Add your cashier/steward accounts, or confirm you will run it alone.', link: '/admin/settings' },
       { key: 'kitchenPin', label: 'Kitchen PIN set', required: true, source: 'AUTO', status: pin.configured ? 'DONE' : 'TODO', hint: pin.configured ? 'The kitchen station can sign in with its PIN.' : 'Set a 4 to 6 digit PIN under Settings > Kitchen so the kitchen tablet can sign in. Share it in person, not in writing.', link: '/admin/settings' },
       { key: 'kdsOpened', label: 'Kitchen display opened on the kitchen device', required: true, source: 'AUTO', status: stationLogin >= 1 ? 'DONE' : 'TODO', hint: stationLogin >= 1 ? 'The kitchen station has signed in.' : 'Sign in on the kitchen tablet with the PIN and open the display.', link: '/admin/settings' },
+      { key: 'geofence', label: 'Ordering only at the restaurant', required: false, source: 'AUTO', status: ops.geofence.enabled ? 'DONE' : 'TODO', hint: ops.geofence.enabled ? `Guests must be within ${ops.geofence.radiusMeters} m to order.` : 'Stops fake orders from a photo of your QR code: set your location under Settings > Ordering & hours.', link: '/admin/settings' },
       { key: 'testOrder', label: 'Test order placed and received', required: true, source: 'AUTO', status: orders >= 1 ? 'DONE' : 'TODO', hint: orders >= 1 ? 'An order has been received.' : 'Scan a table QR and place a test order. It must appear on the kitchen display.', link: '/admin/orders' },
       { key: 'testCompleted', label: 'Test order taken through to completed', required: true, source: 'AUTO', status: completed >= 1 ? 'DONE' : 'TODO', hint: completed >= 1 ? 'An order has been completed.' : 'Move the test order to Ready and Completed, and mark it paid, to check the whole flow including the bill.', link: '/admin/orders' },
     ];

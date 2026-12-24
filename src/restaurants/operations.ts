@@ -6,6 +6,8 @@
 // restaurant so new rules never need a schema change.
 // ─────────────────────────────────────────────────────────────────────────────
 
+import { DEFAULT_GEOFENCE, resolveGeofence, type OutletGeofence } from './geofence.js';
+
 export const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'] as const;
 export type DayKey = (typeof DAYS)[number];
 
@@ -36,6 +38,8 @@ export interface OutletOperations {
   stewardCanSettle: boolean;
   /** Delivery pricing, set per outlet (T-007). The server charges exactly this; the guest screen only displays it. */
   delivery: { feeRupees: number; minOrderRupees: number };
+  /** Only accept guest orders placed at the restaurant. See geofence.ts. */
+  geofence: OutletGeofence;
 }
 
 const day = (open = '09:00', close = '23:00'): DayHours => ({ closed: false, open, close });
@@ -52,6 +56,7 @@ export const DEFAULT_OPERATIONS: OutletOperations = {
   stewardCanSettle: false,
   // Rs 30 was the hard-coded fee before it became a setting, so existing outlets keep charging what they did
   delivery: { feeRupees: 30, minOrderRupees: 0 },
+  geofence: DEFAULT_GEOFENCE,
 };
 
 /** Fill any missing keys so older outlets (with `null` / partial JSON) behave like defaults. */
@@ -66,6 +71,7 @@ export function resolveOperations(raw?: Partial<OutletOperations> | null): Outle
     orderTypes: { ...DEFAULT_OPERATIONS.orderTypes, ...(r.orderTypes ?? {}) },
     payments: { ...DEFAULT_OPERATIONS.payments, ...(r.payments ?? {}) },
     delivery: { ...DEFAULT_OPERATIONS.delivery, ...(r.delivery ?? {}) },
+    geofence: resolveGeofence(r.geofence),
   };
 }
 

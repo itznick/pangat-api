@@ -13,6 +13,8 @@ import {
   ValidateNested,
 } from 'class-validator';
 
+import { GEOFENCE_RADIUS } from '../geofence.js';
+
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 class DayHoursDto {
@@ -54,6 +56,15 @@ class DeliveryDto {
   @IsOptional() @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) @Max(100000) minOrderRupees?: number;
 }
 
+class GeofenceDto {
+  @ValidateIf((o) => o.enabled !== undefined) @IsBoolean() enabled?: boolean;
+  // null clears the point
+  @IsOptional() @IsNumber() @Min(-90) @Max(90) latitude?: number | null;
+  @IsOptional() @IsNumber() @Min(-180) @Max(180) longitude?: number | null;
+  @ValidateIf((o) => o.radiusMeters !== undefined) @IsInt() @Min(GEOFENCE_RADIUS.min) @Max(GEOFENCE_RADIUS.max) radiusMeters?: number;
+  @ValidateIf((o) => o.includeTakeaway !== undefined) @IsBoolean() includeTakeaway?: boolean;
+}
+
 export class OperationsDto {
   @IsOptional() @IsBoolean() acceptingOrders?: boolean;
   @IsOptional() @IsString() @MaxLength(200) pausedMessage?: string;
@@ -65,6 +76,7 @@ export class OperationsDto {
   @IsOptional() @IsString() @MaxLength(240) receiptFooter?: string;
   @IsOptional() @IsBoolean() stewardCanSettle?: boolean;
   @IsOptional() @ValidateNested() @Type(() => DeliveryDto) delivery?: DeliveryDto;
+  @IsOptional() @ValidateNested() @Type(() => GeofenceDto) geofence?: GeofenceDto;
 }
 
 export class UpdateSettingsDto {

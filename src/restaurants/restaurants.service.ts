@@ -468,8 +468,9 @@ export class RestaurantsService {
       if (reactivating && outletForSeat) await reserveStaffSeat(em, restaurantId, capacity, 1, null, 'staff-reactivation');
       const persisted = await em.getRepository(Staff).save(staff);
       const after = { name: persisted.name, phone: persisted.phone, role: persisted.role, isActive: persisted.isActive };
+    // Old tokens stay dead even if the account is switched on again later (same as the platform console's deactivation)
+    if (deactivated) staff.passwordChangedAt = new Date();
       await this.audit(restaurantId, 'STAFF', staffId, roleChanged ? 'STAFF_ROLE_CHANGED' : deactivated ? 'STAFF_DEACTIVATED' : 'STAFF_UPDATED', actor, { target: persisted.email, before, after }, em, persisted.organizationId);
-      // A deactivated person must be signed out at once (the token check already enforces it; this also invalidates old tokens)
       return persisted;
     });
     return RestaurantsService.publicStaff(saved);

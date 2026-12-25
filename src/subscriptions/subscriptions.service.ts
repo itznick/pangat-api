@@ -59,6 +59,7 @@ export class SubscriptionsService implements OnModuleInit {
 
   /** Set by CheckoutService on start-up. Absent in unit tests and when Razorpay checkout is not wired in: every call below is optional. */
   private checkoutHooks?: CheckoutHooks;
+  private readonly gatewayQueue = new Map<string, Promise<unknown>>();
   setCheckoutHooks(hooks: CheckoutHooks) {
     this.checkoutHooks = hooks;
   }
@@ -328,8 +329,8 @@ export class SubscriptionsService implements OnModuleInit {
     const listPrice = Number(sub.plan.basePrice);
     const base = sub.effectiveBasePaise != null ? Number(sub.effectiveBasePaise) / 100 : listPrice;
     const taxRate = Number(sub.plan.taxPercentage || 18.00);
-    const taxAmount = Math.round(base * (taxRate / 100) * 100) / 100;
-    const totalPayable = Math.round((base + taxAmount) * 100) / 100;
+    // the same split the checkout and the invoice use, so the three never differ by a paisa
+    const { taxRupees: taxAmount, totalRupees: totalPayable } = this.calculateTaxes(Math.round(base * 100), taxRate, org.billingStateCode);
     const pendingCheckout = (await this.checkoutHooks?.describePending(organizationId).catch(() => null)) ?? null;
 
     const entitlements = await getEntitlements(this.dataSource, organizationId);
@@ -415,8 +416,11 @@ export class SubscriptionsService implements OnModuleInit {
    * Process incoming Razorpay webhook event with cryptographic HMAC-SHA256 verification.
    * Idempotent event processing prevents duplicate billing or charge records.
    */
-  async handleRazorpayWebhook(rawBody: string, signature: string, eventPayload: any) {
+  async handleRazorpayWebhook(rawBody: string, signature: string, payload: any, headerEventId?: string) {
     const started = Date.now();
+    // Razorpay names the event in the x-razorpay-event-id header, not in the body. Without either, identical bytes are the same event.
+    const eventId = payload?.id || payload?.event_id || headerEventId?.trim() || `sha256-${crypto.createHash('sha256').update(rawBody).digest('hex')}`;
+    const eventPayload = payload && typeof payload === 'object' ? { ...payload, id: String(eventId).slice(0, 150) } : payload;
     // The webhook can grant paid access, so it is NEVER accepted unsigned, in any environment.
     const secret = String(getSetting('gateway.razorpayWebhookSecret') || process.env.RAZORPAY_WEBHOOK_SECRET || '');
     if (!secret) {
@@ -491,7 +495,22 @@ export class SubscriptionsService implements OnModuleInit {
     }
   }
 
+  /** Deliveries about one gateway subscription are applied one after the other: the webhook and the browser often report a payment together. */
   private async processVerifiedWebhook(eventPayload: any) {
+    const p = eventPayload?.payload;
+    const key = p?.subscription?.entity?.id || p?.invoice?.entity?.subscription_id || p?.payment?.entity?.subscription_id || p?.refund?.entity?.payment_id || p?.payment?.entity?.id;
+    if (!key) return this.applyGatewayEvent(eventPayload);
+    const previous = this.gatewayQueue.get(key) ?? Promise.resolve();
+    const turn = previous.catch(() => undefined).then(() => this.applyGatewayEvent(eventPayload));
+    this.gatewayQueue.set(key, turn);
+    try {
+      return await turn;
+    } finally {
+      if (this.gatewayQueue.get(key) === turn) this.gatewayQueue.delete(key);
+    }
+  }
+
+  private async applyGatewayEvent(eventPayload: any) {
     const event = eventPayload?.event;
     const eventId = eventPayload?.id || eventPayload?.event_id || `evt-${Date.now()}`;
     const contains = eventPayload?.payload;
@@ -541,6 +560,13 @@ export class SubscriptionsService implements OnModuleInit {
         relations: { plan: true },
         order: { createdAt: 'DESC' },
       });
+      // The notes only say whose subscription this is, not that it is the one they are on. A replaced or abandoned one (we cancel those
+      // ourselves) must not cancel, halt or extend the plan in force. A failed attempt is still recorded on the billing page.
+      if (sub && rzpSubId && event !== 'payment.failed' && !(await this.mayActThroughNotes(sub, event, rzpSubId))) {
+        this.logger.log(`Ignoring ${event} for ${rzpSubId}: organisation ${sub.organizationId} is not on that subscription`);
+        await this.checkoutHooks?.onIgnoredEvent(event, rzpSubId, { organizationId: sub.organizationId, paymentEntity, eventId });
+        return { status: 'ignored_not_the_current_subscription', organizationId: sub.organizationId, rzpSubId };
+      }
     }
     if (!sub && refundEntity?.payment_id) {
       const inv = await this.invoiceRepo.findOne({ where: { razorpayPaymentId: refundEntity.payment_id } });
@@ -553,6 +579,15 @@ export class SubscriptionsService implements OnModuleInit {
     }
 
     const organizationId = sub.organizationId;
+
+    // "Payment failed" delivered late, after the retry already succeeded, is old news: the restaurant has paid
+    if ((event === 'subscription.pending' || event === 'subscription.halted') && eventPayload?.created_at) {
+      const lastPaid = await this.invoiceRepo.findOne({ where: { subscriptionId: sub.id, status: SubscriptionInvoiceStatus.PAID }, order: { paidAt: 'DESC' } });
+      if (lastPaid?.paidAt && Number(eventPayload.created_at) < Math.floor(new Date(lastPaid.paidAt).getTime() / 1000)) {
+        await this.recordAudit(organizationId, 'STALE_EVENT_IGNORED', 'RAZORPAY_WEBHOOK', `${event} from before the last payment was ignored`, eventId, { rzpSubId });
+        return { status: 'ignored_older_than_last_payment', organizationId };
+      }
+    }
 
     switch (event) {
       case 'payment.failed': {
@@ -667,14 +702,16 @@ export class SubscriptionsService implements OnModuleInit {
         // While a coupon is in force the taxable value is the DISCOUNTED price; the list price and the discount are recorded beside it.
         const listPaise = Number(sub.plan.basePricePaise) || Math.round(Number(sub.plan.basePrice) * 100);
         const basePaise = sub.effectiveBasePaise != null ? Number(sub.effectiveBasePaise) : listPaise;
-        const discountPaise = Math.max(0, listPaise - basePaise);
         const taxRate = Number(sub.plan.taxPercentage || 18.00);
         // The customer's own billing profile decides the place of supply; gateway notes are only a fallback for customers without one
         const org = await this.orgRepo.findOne({ where: { id: organizationId } });
         const buyerState = org?.billingStateCode || subEntity?.notes?.stateCode || paymentEntity?.notes?.stateCode || null;
         const buyerGstin = org?.billingGstin || subEntity?.notes?.buyerGstin || paymentEntity?.notes?.buyerGstin || null;
 
-        const taxes = this.calculateTaxes(basePaise, taxRate, buyerState);
+        // The invoice states what Razorpay really took. It differs from today's price when the plan was re-priced after they subscribed:
+        // the gateway keeps charging the amount they agreed to.
+        const taxes = this.taxesForCharge(basePaise, taxRate, buyerState, Number(paymentEntity?.amount));
+        const discountPaise = sub.effectiveBasePaise != null ? Math.max(0, listPaise - taxes.basePaise) : 0;
 
         // Number and invoice are written in ONE transaction: a failed insert does not burn a serial
         const invoice = await this.inTransaction(async (em) => {
@@ -706,7 +743,12 @@ export class SubscriptionsService implements OnModuleInit {
           paidAt: new Date(),
           });
           return em ? em.getRepository(SubscriptionInvoice).save(created) : this.invoiceRepo.save(created);
+        }).catch((e) => {
+          // another server instance invoiced this payment a moment ago
+          if (e?.code === '23505' && String(e?.detail || '').includes('razorpay_payment_id')) return null;
+          throw e;
         });
+        if (!invoice) return { status: 'duplicate_payment_ignored', organizationId };
         const invoiceNumber = invoice.invoiceNumber;
 
         await this.recordAudit(
@@ -769,6 +811,28 @@ export class SubscriptionsService implements OnModuleInit {
 
     invalidateOrgAccess(organizationId);
     return { status: 'processed', eventId, event, organizationId };
+  }
+
+  /**
+   * May an event for a gateway subscription that is NOT linked to the organisation still act on it?
+   *  - never when it belongs to one of our checkouts (the checkout decides) or was replaced by one;
+   *  - except a plan waiting to start whose first charge has just failed: that opens the grace period;
+   *  - for a subscription made by hand in the Razorpay dashboard with the organisation in its notes: captured money always counts,
+   *    anything else only when the organisation is not linked to another subscription.
+   */
+  private async mayActThroughNotes(sub: OrganizationSubscription, event: string, rzpSubId: string): Promise<boolean> {
+    const checkout = await this.checkoutHooks?.checkoutState(rzpSubId);
+    if (checkout) return event === 'subscription.pending' && checkout === 'START_DUE';
+    return !sub.razorpaySubscriptionId || event === 'subscription.charged' || event === 'payment.captured';
+  }
+
+  /** The tax split of `basePaise`, or, when a different amount was captured, of the amount that was captured. Always adds up to it. */
+  private taxesForCharge(basePaise: number, taxRate: number, buyerState: string | null, capturedPaise: number) {
+    const expected = this.calculateTaxes(basePaise, taxRate, buyerState);
+    if (!(capturedPaise > 0) || capturedPaise === expected.totalPaise) return expected;
+    const t = this.calculateTaxes(Math.round((capturedPaise * 100) / (100 + taxRate)), taxRate, buyerState);
+    const base = capturedPaise - t.taxPaise;
+    return { ...t, basePaise: base, baseRupees: base / 100, totalPaise: capturedPaise, totalRupees: capturedPaise / 100 };
   }
 
   /**

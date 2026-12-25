@@ -15,6 +15,8 @@ import { EntitlementService } from '../subscriptions/entitlement.service.js';
 import { decideFeature, featureError } from '../subscriptions/subscription-access.js';
 import { assertInitialTablesFit, loadCapacityContext, reserveOutletCapacity, resolveInitialTables } from '../subscriptions/capacity.js';
 import { AuditService } from '../audit/audit.service.js';
+import { canListOutlets } from '../platform/permissions.js';
+import { isUuidShaped, UUID_SLUG_MESSAGE } from '../common/security/outlet-slug.js';
 
 @Injectable()
 export class OrganizationsService {
@@ -32,6 +34,9 @@ export class OrganizationsService {
 
   async listOutlets(user: any, requestedOrgId?: string): Promise<Restaurant[]> {
     if (user.role === 'PLATFORM_SUPER_ADMIN' || user.role === StaffRole.PLATFORM_SUPER_ADMIN) {
+      if (!canListOutlets(user.platformPermissions)) {
+        throw new ForbiddenException('Access denied: your platform role cannot view restaurants.');
+      }
       if (requestedOrgId) {
         return this.restaurantRepo.find({
           where: { organizationId: requestedOrgId },
@@ -80,6 +85,8 @@ export class OrganizationsService {
         'Valid organization context is required to create a new restaurant outlet. Please contact platform administration.',
       );
     }
+
+    if (isUuidShaped(dto.slug)) throw new BadRequestException(UUID_SLUG_MESSAGE);
 
     // Check slug collision
     const existing = await this.restaurantRepo.findOne({

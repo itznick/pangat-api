@@ -551,7 +551,6 @@ describe('Money that arrives when the order can no longer take it is sent back a
     const o = await ready('r2');
     const ord = await placeOrder(o);
     const s = (await startPay(ord)).data;
-    const methodBefore = (await orderRow(ord.id)).payment_method;
     assert.equal((await call('PATCH', `/orders/${ord.id}/mark-paid`, { token: o.token })).status, 200, 'the cashier takes cash first');
     const pay = fake.pay(s.razorpayOrderId);
     fake.reset();
@@ -559,7 +558,7 @@ describe('Money that arrives when the order can no longer take it is sent back a
     assert.equal(v.data.paid, false);
     assert.equal(fake.callsTo('POST', /refund$/).length, 1);
     assert.equal((await orderRow(ord.id)).payment_status, 'PAID');
-    assert.equal((await orderRow(ord.id)).payment_method, methodBefore, 'how it was really paid is not overwritten');
+    assert.equal((await orderRow(ord.id)).payment_method, 'PAY_AT_COUNTER', 'cash is recorded as cash, whatever the guest first chose, and the late online payment does not overwrite it');
     assert.equal((await opRows(ord.id))[0].status, 'REFUNDED');
     assert.equal(Number((await db.query(`SELECT COUNT(*) FROM tax_documents WHERE order_id = $1 AND kind = 'BILL'`, [ord.id])).rows[0].count), 1);
   });

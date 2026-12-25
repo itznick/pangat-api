@@ -11,7 +11,7 @@ import {
   Max,
   MaxLength,
   Matches, ValidateIf } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 
 export class CreateOutletDto {
   @IsString()
@@ -27,6 +27,7 @@ export class CreateOutletDto {
 
   @IsString()
   @IsOptional()
+  @MaxLength(140)
   branchArea?: string;
 
   // Optional at creation: the owner adds and CONFIRMS their own UPI ID later; we never invent one.
@@ -35,16 +36,21 @@ export class CreateOutletDto {
   @Matches(/^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9]{2,32}$/, { message: 'Enter a valid UPI ID such as name@bank' })
   upiVpa?: string;
 
+  // Printed on every bill, so the same rule as Settings applies here: a mistyped number must not reach guests' tax invoices
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
+  @ValidateIf((o) => o.gstin !== undefined && o.gstin !== null && o.gstin !== '') // blank = not registered
   @IsString()
-  @IsOptional()
+  @Matches(/^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/, { message: 'Enter a valid 15-character GSTIN, for example 27AAAAA0000A1Z5' })
   gstin?: string;
 
   @IsString()
   @IsOptional()
+  @MaxLength(30)
   phone?: string;
 
   @IsString()
   @IsOptional()
+  @MaxLength(180)
   email?: string;
 
   @Type(() => Number)

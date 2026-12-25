@@ -2,6 +2,7 @@ import { runPrivacyRetention } from '../privacy/retention.js';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { EventsGateway } from '../events/events.gateway.js';
+import { CheckoutService } from '../subscriptions/checkout.service.js';
 import { derivedStatus, ensureTrial, invalidateOrgAccess } from '../subscriptions/subscription-access.js';
 import { CommsService } from './comms.service.js';
 import { PlatformEventsService } from './events.service.js';
@@ -27,6 +28,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     private readonly comms: CommsService,
     private readonly metrics: MetricsService,
     private readonly gateway: EventsGateway,
+    private readonly checkout: CheckoutService,
   ) {
     this.jobs = [
       { name: 'health-snapshot', label: 'Health sampling', everyMs: 5 * 60_000, firstDelayMs: 20_000, run: () => this.healthSnapshot() },
@@ -159,7 +161,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         reminders++;
       }
     }
-    return { trialsCreated, checked: lapsed.length, movedToGrace: toGrace, expired, trialReminders: reminders };
+    const oldPlansStopped = await this.checkout.retryFailedCancels(); // replaced Razorpay subscriptions that could not be cancelled at the time
+    return { trialsCreated, checked: lapsed.length, movedToGrace: toGrace, expired, trialReminders: reminders, oldPlansStopped };
   }
 
   /** Operational logs only. The audit log is never pruned. */

@@ -29,9 +29,9 @@ export class RestaurantsAdminService {
   async list(q: {
     q?: string; status?: string; verification?: string; plan?: string; subscription?: string; onboarding?: string;
     from?: string; to?: string; sort?: string; order?: string; page?: number; limit?: number;
-  }) {
-    const limit = Math.min(100, Math.max(1, Number(q.limit) || 25));
-    const page = Math.max(1, Number(q.page) || 1);
+  }, forExport = false) {
+    const limit = forExport ? 100000 : Math.min(100, Math.max(1, Number(q.limit) || 25));
+    const page = forExport ? 1 : Math.max(1, Number(q.page) || 1);
     const eff = effectiveStatusSql('s');
     const params: unknown[] = [];
     const cond: string[] = [];

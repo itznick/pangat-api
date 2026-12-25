@@ -1,3 +1,4 @@
+import { dateParam } from '../common/date-param.js';
 import { Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { LATEST_SUB_SQL, effectiveStatusSql } from './subscriptions-admin.service.js';
@@ -20,8 +21,8 @@ export class DashboardService {
   ) {}
 
   async overview(q: { from?: string; to?: string; compare?: string }) {
-    const to = q.to ? new Date(q.to) : new Date();
-    const from = q.from ? new Date(q.from) : new Date(to.getTime() - 30 * DAY);
+    const to = dateParam(q.to, 'to') ?? new Date();
+    const from = dateParam(q.from, 'from') ?? new Date(to.getTime() - 30 * DAY);
     const spanMs = Math.max(DAY, to.getTime() - from.getTime());
     const compare = q.compare === 'year' || q.compare === 'none' ? q.compare : 'previous';
     let pFrom: Date | null = null;

@@ -155,6 +155,8 @@ export class OrdersService {
     if (getSetting<boolean>('general.publicOrderingEnabled') === false) {
       throw new BadRequestException('Ordering is temporarily unavailable. Please ask the staff for help.');
     }
+    // An outlet deactivated in the Super Admin console takes no orders
+    if (restaurant.isActive === false) throw new BadRequestException('This outlet is not taking orders right now. Please ask the staff for help.');
     // Platform feature switch for QR ordering (global kill switch or a per-restaurant override)
     if (restaurant.organizationId) {
       // QR ordering is a plan feature (plan + platform kill switch + per-restaurant override), decided by the shared resolver

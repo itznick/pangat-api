@@ -13,8 +13,8 @@ const db = new pg.Client({ connectionString: process.env.DATABASE_URL })
 const PW = 'Sturdy-Mango-7731'
 const uid = () => crypto.randomBytes(5).toString('hex')
 
-async function call(method, path, { token, body } = {}) {
-  const r = await fetch(API + path, { method, headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) })
+async function call(method, path, { token, body, headers } = {}) {
+  const r = await fetch(API + path, { method, headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers }, body: body === undefined ? undefined : JSON.stringify(body) })
   const j = await r.json().catch(() => null)
   return { status: r.status, data: j?.data, message: String(j?.message ?? '') }
 }
@@ -141,5 +141,23 @@ describe('platform administrators', () => {
     assert.equal((await call('POST', '/admin/provision', { token, body: body(`Foo Bar ${u}!`) })).status, 201)
     assert.equal((await db.query('SELECT 1 FROM restaurants WHERE slug = $1', [`foo-bar-${u}`])).rowCount, 1)
     assert.equal((await call('POST', '/admin/provision', { token, body: body('!!!') })).status, 400)
+  })
+  it('an outlet deactivated by the platform takes no orders until it is activated again', async () => {
+    const { accessToken: token } = await platformAdmin(null)
+    const slug = `lsec-off-${uid()}`
+    assert.equal((await signup({ slug })).status, 201)
+    const outlet = (await db.query('SELECT r.id, r.slug, m.id AS item FROM restaurants r JOIN menu_items m ON m.restaurant_id = r.id WHERE r.slug = $1 LIMIT 1', [slug])).rows[0]
+    const order = () => call('POST', '/orders', { headers: { 'x-idempotency-key': crypto.randomUUID() }, body: { restaurantSlug: outlet.slug, orderType: 'DINE_IN', tableNumber: 'T01', items: [{ menuItemId: outlet.item, quantity: 1 }], paymentMethod: 'PAY_AT_COUNTER' } })
+    const set = (isActive) => call('POST', `/admin/outlets/${outlet.id}/status`, { token, body: { isActive, reason: 'closed for good' } })
+    const first = await order()
+    assert.equal(first.status, 201, first.message)
+    assert.equal((await set(false)).status, 200)
+    try {
+      assert.equal((await order()).status, 400)
+      assert.equal((await call('GET', `/menu/public/${outlet.slug}`)).data.restaurant.ordering.accepting, false)
+    } finally {
+      await set(true)
+    }
+    assert.equal((await order()).status, 201)
   })
 })

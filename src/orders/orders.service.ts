@@ -1,4 +1,5 @@
 import { SlidingWindowLimiter } from '../common/security/sliding-window.js';
+import { sameSecret } from '../common/security/same-secret.js';
 import { issueBillNumber, issueCreditNote } from '../billing/document-numbers.js';
 import { PRIVACY_POLICY_VERSION } from '../platform/compliance.js';
 import { assertPlatformMerchantAccess } from '../common/guards/platform-merchant-access.js';
@@ -531,10 +532,11 @@ export class OrdersService {
    * Same access rules as the order itself: staff of the outlet, or the diner holding the tracking token. The kitchen role never gets bills.
    */
   async getBill(idOrToken: string, token: string | undefined, user?: any) {
-    if (user && user.role === StaffRole.CHEF && !user.isPlatformAdmin) {
+    const authorised: any = await this.findOrderForCaller(idOrToken, token, user);
+    // (the kitchen role's own dinner bill, opened with its tracking token, comes back as the guest projection and is fine)
+    if (user && user.role === StaffRole.CHEF && !user.isPlatformAdmin && authorised.restaurantId) {
       throw new ForbiddenException('Bills are not available to the kitchen role');
     }
-    const authorised: any = await this.findOrderForCaller(idOrToken, token, user);
     // A guest with a tracking link is authorised against a restricted projection that has no outlet or tax-document fields. The bill needs the
     // full record, so load it (authorisation has already passed: this is the same order the caller proved they may see).
     const order: any = authorised.restaurantId
@@ -615,8 +617,12 @@ export class OrdersService {
       throw new NotFoundException('Order not found');
     }
 
+    // Whoever presents the private tracking token is looking at their own order, even in a browser that is also signed in to a console
+    // (an owner trying their own QR code, a cook of another restaurant having dinner): they get the guest's view, not a refusal.
+    const isTokenMatch = sameSecret(cleanIdentifier, order.trackingToken) || sameSecret(cleanToken, order.trackingToken);
+
     // 1. Authenticated Staff Access
-    if (user) {
+    if (user && !isTokenMatch) {
       const isPlatformAdmin =
         user.isPlatformAdmin === true || user.role === StaffRole.PLATFORM_SUPER_ADMIN;
       if (isPlatformAdmin) {
@@ -637,10 +643,6 @@ export class OrdersService {
 
     // 2. Unauthenticated Diner Tracking Access:
     // Requires exact match with high-entropy tracking token to prevent sequential/enumerable order scraping.
-    const isTokenMatch =
-      order.trackingToken &&
-      (cleanIdentifier === order.trackingToken || cleanToken === order.trackingToken);
-
     if (!isTokenMatch) {
       // Non-disclosing 404 to block order enumeration attacks
       throw new NotFoundException('Order not found');
@@ -708,12 +710,8 @@ export class OrdersService {
     expectedRestaurantId?: string,
   ): Promise<Order> {
     const order = await this.findOne(id);
-    const given = (token || '').trim();
-    const ok =
-      Boolean(order.trackingToken) &&
-      given.length === order.trackingToken!.length &&
-      crypto.timingSafeEqual(Buffer.from(given), Buffer.from(order.trackingToken!));
-    if (!ok || (expectedRestaurantId && order.restaurantId !== expectedRestaurantId)) {
+    const given = String(token || '').trim();
+    if (!sameSecret(given, order.trackingToken) || (expectedRestaurantId && order.restaurantId !== expectedRestaurantId)) {
       throw new NotFoundException('Order not found'); // non-disclosing
     }
     if (order.orderStatus === OrderStatus.CANCELLED) {
@@ -1344,6 +1342,8 @@ export class OrdersService {
    */
   async setServiceCharge(idOrToken: string, include: boolean, token?: string, user?: any): Promise<any> {
     if (typeof include !== 'boolean') throw new BadRequestException('Say whether the service charge is included (true or false).');
+    // The guest's own screen always sends the tracking token: a console session in the same browser does not make it a staff change
+    if (user && token && (await this.orderRepo.findOne({ where: { trackingToken: token } }))) user = undefined;
     if (user) {
       const isPlatformAdmin = user.isPlatformAdmin === true || user.role === StaffRole.PLATFORM_SUPER_ADMIN;
       if (isPlatformAdmin || !OrdersService.SERVICE_CHARGE_ROLES.includes(user.role)) {

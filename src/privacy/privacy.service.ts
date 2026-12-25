@@ -161,14 +161,17 @@ export class PrivacyService {
     return { phone: maskPhone(phone), orders, leads };
   }
 
-  /** ERASURE: remove contact details from every order and delete demo requests for one phone number. Bills (amounts, items, tax) stay. */
+  /** ERASURE: remove contact details (and the free-text notes guests typed on dishes) from every order and delete demo requests for one phone number. Bills (amounts, items, tax) stay. */
   async anonymise(phone: string, actor: AuditActor, requestRef?: string) {
     const key = phoneKey(phone);
     if (key.length < 10) throw new BadRequestException('Enter a full 10-digit phone number');
     const orders = (await this.ds.query(
-      `UPDATE orders SET customer_name = NULL, customer_phone = NULL, delivery_address = NULL, delivery_instructions = NULL,
-         feedback = CASE WHEN feedback IS NULL THEN NULL ELSE feedback - 'comment' END
-       WHERE right(regexp_replace(customer_phone, '\\D', '', 'g'), 10) = $1 RETURNING id`,
+      `WITH erased AS (
+         UPDATE orders SET customer_name = NULL, customer_phone = NULL, delivery_address = NULL, delivery_instructions = NULL,
+           feedback = CASE WHEN feedback IS NULL THEN NULL ELSE feedback - 'comment' END
+         WHERE right(regexp_replace(customer_phone, '\\D', '', 'g'), 10) = $1 RETURNING id),
+       item_notes AS (UPDATE order_items SET notes = NULL WHERE notes IS NOT NULL AND order_id IN (SELECT id FROM erased))
+       SELECT id FROM erased`,
       [key],
     )) as unknown[];
     const ordersCount = Array.isArray(orders[0]) ? (orders[0] as unknown[]).length : orders.length;

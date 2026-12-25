@@ -113,7 +113,7 @@ export class SubscriptionsController {
     @Req() req: any,
   ) {
     // Signature must be checked against the exact bytes received, not a re-serialised copy
-    const rawBody: string = req?.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(payload);
+    const rawBody: string = req?.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(payload ?? '');
     const result = await this.subscriptionsService.handleRazorpayWebhook(
       rawBody,
       signature || '',

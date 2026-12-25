@@ -18,9 +18,9 @@ export class UsersAdminService {
   constructor(private readonly ds: DataSource, private readonly audit: PlatformAuditService, private readonly passwordLinks: PasswordLinkService) {}
 
   // ── merchant users ───────────────────────────────────────────────────────
-  async list(q: { q?: string; role?: string; status?: string; organizationId?: string; sort?: string; order?: string; page?: number; limit?: number }) {
-    const limit = Math.min(100, Math.max(1, Number(q.limit) || 25));
-    const page = Math.max(1, Number(q.page) || 1);
+  async list(q: { q?: string; role?: string; status?: string; organizationId?: string; sort?: string; order?: string; page?: number; limit?: number }, forExport = false) {
+    const limit = forExport ? 100000 : Math.min(100, Math.max(1, Number(q.limit) || 25));
+    const page = forExport ? 1 : Math.max(1, Number(q.page) || 1);
     const p: unknown[] = [];
     const c: string[] = [];
     const add = (sql: string, v: unknown) => { p.push(v); c.push(sql.replace(/\?/g, `$${p.length}`)); };

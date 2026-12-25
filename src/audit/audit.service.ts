@@ -49,7 +49,7 @@ export class AuditService {
         entityId: dto.entityId,
         action: dto.action,
         staffId: dto.staffId || null,
-        staffName: dto.staffName || null,
+        staffName: dto.staffName?.slice(0, 100) || null, // the column is shorter than a staff name may be; it must never undo the change being recorded
         staffRole: dto.staffRole || null,
         actorEmail: dto.staffEmail || null,
         reason: dto.reason || null,

@@ -23,3 +23,8 @@ export class UpdatePrivacyRequestDto {
 export class PhoneDto {
   @IsString() @MinLength(7) @MaxLength(20) phone: string;
 }
+
+/** A class, not an inline type: only classes are validated, and this one starts an erasure that cannot be undone. */
+export class ErasePhoneDto extends PhoneDto {
+  @IsOptional() @IsString() @MaxLength(60) requestReference?: string;
+}

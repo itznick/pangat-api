@@ -12,9 +12,25 @@ import {
   Logger,
 } from '@nestjs/common';
 import { Request, Response } from 'express';
+import { QueryFailedError } from 'typeorm';
 import { reportServerError } from '../../platform/monitoring.service.js';
 import { currentRequest } from '../request-context.js';
 import { redactText, redactUrl } from '../log-redaction.js';
+
+/**
+ * PostgreSQL errors that mean "the caller sent a value the database cannot hold" (over-long text, number out of range, malformed ID or date)
+ * or "somebody else just took it" (two people registering the same link or email at the same instant). They are answers for the caller, not
+ * outages: a 500 here showed owners "Internal server error" for a long address and raised an incident alert. Nothing from the database
+ * message is repeated to the client; it is still logged below.
+ */
+const DATABASE_INPUT_ERRORS: Record<string, { status: number; message: string }> = {
+  '22P02': { status: HttpStatus.BAD_REQUEST, message: 'One of the values sent is not valid' },
+  '22001': { status: HttpStatus.BAD_REQUEST, message: 'One of the values sent is too long' },
+  '22003': { status: HttpStatus.BAD_REQUEST, message: 'One of the numbers sent is out of range' },
+  '22007': { status: HttpStatus.BAD_REQUEST, message: 'One of the dates sent is not valid' },
+  '22008': { status: HttpStatus.BAD_REQUEST, message: 'One of the dates sent is not valid' },
+  '23505': { status: HttpStatus.CONFLICT, message: 'That already exists. Reload the page and try again.' },
+};
 
 @Catch()
 export class HttpExceptionFilter implements ExceptionFilter {
@@ -28,11 +44,14 @@ export class HttpExceptionFilter implements ExceptionFilter {
     // Errors raised by the body parser (oversized / malformed JSON) are client errors carrying their own 4xx status
     const parserStatus = !(exception instanceof HttpException) ? (exception as any)?.status ?? (exception as any)?.statusCode : undefined;
     const clientParserError = typeof parserStatus === 'number' && parserStatus >= 400 && parserStatus < 500 && Boolean((exception as any)?.expose ?? (exception as any)?.type);
+    const dbInputError = exception instanceof QueryFailedError ? DATABASE_INPUT_ERRORS[String((exception as any).code ?? (exception as any).driverError?.code)] : undefined;
     const status = clientParserError
       ? parserStatus
-      : exception instanceof HttpException
-        ? exception.getStatus()
-        : HttpStatus.INTERNAL_SERVER_ERROR;
+      : dbInputError
+        ? dbInputError.status
+        : exception instanceof HttpException
+          ? exception.getStatus()
+          : HttpStatus.INTERNAL_SERVER_ERROR;
 
     const exRes =
       exception instanceof HttpException ? exception.getResponse() : null;
@@ -61,7 +80,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
             ]
         : clientParserError
           ? [parserStatus === 413 ? 'Request body is too large' : 'Malformed request body']
-          : ['Internal server error'];
+          : [dbInputError?.message ?? 'Internal server error'];
 
     // Nest wraps JSON syntax errors as a plain 400 whose message is the raw parser text: replace it with a generic one
     if (status === 400 && messages.some((m) => /JSON|Unexpected token|Expected (property name|double-quoted|','|'\})/i.test(String(m)) && /position|line \d+ column/i.test(String(m)))) {

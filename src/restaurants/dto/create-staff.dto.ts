@@ -31,6 +31,7 @@ export class CreateStaffDto {
   name: string;
 
   @IsEmail()
+  @MaxLength(180)
   @IsNotDisposableEmail()
   email: string;
 

@@ -22,6 +22,7 @@ import { AuditService } from '../audit/audit.service.js';
 import { EntitlementService } from '../subscriptions/entitlement.service.js';
 import { isSystemAccountEmail, loadCapacityContext, reserveStaffSeat } from '../subscriptions/capacity.js';
 import { BCRYPT_COST } from '../common/security/passwords.js';
+import { isUuidShaped } from '../common/security/outlet-slug.js';
 import { assertPasswordAllowed } from '../common/security/password-policy.js';
 import { EmailDeliveryService } from '../common/services/email-delivery.service.js';
 import { renderEmail } from '../common/services/email-template.js';
@@ -55,18 +56,15 @@ export class RestaurantsService {
     const clean = identifier.trim();
     const cleanLower = clean.toLowerCase();
     
-    // Check if identifier is a UUID
-    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean);
-
-    const restaurant = isUuid
-      ? await this.restaurantRepo.findOne({
-          where: [{ id: clean }, { slug: cleanLower }],
-          relations: { tables: true },
-        })
-      : await this.restaurantRepo.findOne({
-          where: [{ slug: cleanLower }, { slug: clean }],
-          relations: { tables: true },
-        });
+    // The slug always wins, exactly as in TenantGuard, which authorises :slug by slug only. Matching "ID or slug" in one query let an outlet
+    // whose slug was another restaurant's ID pass the guard as itself and then act on that other restaurant.
+    let restaurant = await this.restaurantRepo.findOne({
+      where: [{ slug: cleanLower }, { slug: clean }],
+      relations: { tables: true },
+    });
+    if (!restaurant && isUuidShaped(clean)) {
+      restaurant = await this.restaurantRepo.findOne({ where: { id: clean }, relations: { tables: true } });
+    }
 
     if (!restaurant) {
       throw new NotFoundException(`Restaurant '${identifier}' not found`);
@@ -296,6 +294,11 @@ export class RestaurantsService {
       throw new ForbiddenException('Only the owner can change the UPI ID, GST details or service charge. Ask your owner to update it.');
     }
 
+    // `null` passes @IsOptional, but these columns always hold a value (a null UPI ID was even saved as the text "null")
+    for (const key of ['name', 'upiVpa', 'hsnSac', 'gstPercentage', 'serviceChargePercentage', 'isVegOnly', 'kdsNewOrderAlert', 'orderReadyChime', 'outOfStockNotification', 'autoDeductInventory'] as const) {
+      if (dto[key] === null) throw new BadRequestException(`${key} cannot be empty`);
+    }
+
     const { operations: operationsDto, ...rest } = dto;
     Object.assign(restaurant, rest);
     // A different UPI ID is a different destination for guests' money: the owner's confirmation never carries over to it
@@ -460,16 +463,19 @@ export class RestaurantsService {
     if (staff.id === actor?.id && dto.isActive === false) {
       throw new BadRequestException('You cannot deactivate your own account');
     }
-    if (dto.name !== undefined) staff.name = dto.name.trim();
-    if (dto.phone !== undefined) staff.phone = dto.phone.trim() || null;
-    if (dto.role !== undefined) staff.role = dto.role;
-    if (dto.isActive !== undefined) {
+    // `null` passes @IsOptional: it clears the phone number and means "not changed" for the rest
+    if (dto.name != null) staff.name = dto.name.trim() || staff.name;
+    if (dto.phone !== undefined) staff.phone = dto.phone?.trim() || null;
+    if (dto.role != null) staff.role = dto.role;
+    if (dto.isActive != null) {
       // re-activation takes a seat again (checked below, under the outlet lock, in the same transaction as the save)
       reactivating = dto.isActive && staff.isActive === false && !isSystemAccountEmail(staff.email);
       staff.isActive = dto.isActive;
     }
     const roleChanged = before.role !== staff.role;
     const deactivated = before.isActive !== false && staff.isActive === false;
+    // Old tokens stay dead even if the account is switched on again later (same as the platform console's deactivation)
+    if (deactivated) staff.passwordChangedAt = new Date();
     const outletForSeat = reactivating ? await this.ownedOutlet(restaurantId) : null;
     const capacity = outletForSeat ? await loadCapacityContext(this.staffRepo.manager.connection, outletForSeat.organizationId) : null;
     const saved = await this.staffRepo.manager.transaction(async (em) => {
@@ -477,7 +483,6 @@ export class RestaurantsService {
       const persisted = await em.getRepository(Staff).save(staff);
       const after = { name: persisted.name, phone: persisted.phone, role: persisted.role, isActive: persisted.isActive };
       await this.audit(restaurantId, 'STAFF', staffId, roleChanged ? 'STAFF_ROLE_CHANGED' : deactivated ? 'STAFF_DEACTIVATED' : 'STAFF_UPDATED', actor, { target: persisted.email, before, after }, em, persisted.organizationId);
-      // A deactivated person must be signed out at once (the token check already enforces it; this also invalidates old tokens)
       return persisted;
     });
     return RestaurantsService.publicStaff(saved);

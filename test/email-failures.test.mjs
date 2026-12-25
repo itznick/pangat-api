@@ -2,6 +2,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import net from 'node:net'
+import nodemailer from 'nodemailer'
 process.env.JWT_SECRET = 'x'.repeat(40)
 const { EmailDeliveryService, resolveEmailProviders } = await import('../dist/common/services/email-delivery.service.js')
 const { OtpService } = await import('../dist/common/services/otp.service.js')
@@ -44,6 +45,48 @@ describe('a second way to send', () => {
   it('a provider that never answers is given up on', async () => {
     process.env.BREVO_API_KEY = 'k'
     await svc().sendTransactionalEmail(mail); assert.ok(calls[0].init.signal instanceof AbortSignal)
+  })
+})
+
+describe('a host that blocks the usual mail ports (Render\'s free plan does)', () => {
+  /** A mail server that takes everything, or hangs up on the login. */
+  const mailServer = (login = true) => new Promise((ok) => {
+    const got = { mails: 0 }
+    const s = net.createServer((c) => {
+      let data = false; c.on('error', () => {}); c.write('220 t\r\n')
+      c.on('data', (b) => { for (const l of String(b).split('\r\n')) {
+        if (data) { if (l === '.') { data = false; got.mails++; c.write('250 ok\r\n') } continue }
+        if (/^EHLO/.test(l)) c.write('250-t\r\n250 AUTH PLAIN\r\n'); else if (/^AUTH/.test(l)) c.write(login ? '235 ok\r\n' : '535 bad login\r\n')
+        else if (l === 'DATA') { data = true; c.write('354 go\r\n') } else if (l) c.write('250 ok\r\n')
+      } })
+    }).listen(0, '127.0.0.1', () => ok({ port: s.address().port, got, close: () => s.close() }))
+  })
+  /** The service with its connections led to local ports; `tried` lists the ports it asked for. */
+  const routed = (ports) => {
+    const s = svc(), tried = []
+    s.openSmtp = (c) => { tried.push(c.port); return nodemailer.createTransport({ host: '127.0.0.1', port: ports[c.port], ...(c.user ? { auth: { user: c.user, pass: c.pass } } : {}) }) }
+    return { s, tried }
+  }
+  const brevoSmtp = () => Object.assign(process.env, { SMTP_HOST: 'smtp-relay.brevo.com', SMTP_PORT: '587', SMTP_USER: 'u', SMTP_PASS: 'p' })
+
+  it('goes through port 2525, and straight to it the next time', async () => {
+    brevoSmtp(); const srv = await mailServer(); const { s, tried } = routed({ 587: await closedPort(), 2525: srv.port })
+    try {
+      assert.equal((await s.sendTransactionalEmail(mail)).delivered, true); assert.deepEqual(tried, [587, 2525])
+      assert.equal((await s.sendTransactionalEmail(mail)).delivered, true); assert.deepEqual(tried, [587, 2525, 2525]); assert.equal(srv.got.mails, 2)
+    } finally { srv.close() }
+  })
+  it('a refused login is not a blocked port: it is reported, not tried again', async () => {
+    brevoSmtp(); const srv = await mailServer(false); const { s, tried } = routed({ 587: srv.port, 2525: srv.port })
+    try { const r = await s.sendTransactionalEmail(mail); assert.equal(r.delivered, false); assert.match(r.fix, /password/i); assert.deepEqual(tried, [587]) } finally { srv.close() }
+  })
+  it('a mail server without that port is only tried once', async () => {
+    brevoSmtp(); process.env.SMTP_HOST = 'smtp.gmail.com'; const { s, tried } = routed({ 587: await closedPort() })
+    assert.match((await s.sendTransactionalEmail(mail)).fix, /port/i); assert.deepEqual(tried, [587])
+  })
+  it('never sends the password in clear on the spare port either', async () => {
+    brevoSmtp(); const t = svc().openSmtp({ host: 'smtp-relay.brevo.com', port: 2525, user: 'u', pass: 'p' })
+    assert.equal(t.options.requireTLS, true); t.close()
   })
 })
 

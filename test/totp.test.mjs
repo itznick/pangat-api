@@ -62,7 +62,7 @@ describe('two-factor service and sign-in', async () => {
     const repo = {
       findOne: async () => staff,
       update: async (_id, patch) => { Object.assign(staff, patch) },
-      createQueryBuilder: () => { const q = { _set: null, _step: null, update() { return q }, set(v) { q._set = v; return q }, where(_s, p) { q._step = p.step; return q }, async execute() { if (staff.totpLastStep == null || staff.totpLastStep < q._step) { Object.assign(staff, q._set); return { affected: 1 } } return { affected: 0 } } }; return q },
+      createQueryBuilder: () => { const q = { _set: null, _step: null, update() { return q }, set(v) { q._set = v; return q }, where(_s, p) { q._step = p.step; q._used = p.used; return q }, async execute() { if (q._used) { const left = (staff.totpRecoveryHashes ?? []).filter((h) => h !== q._used); const hit = left.length < (staff.totpRecoveryHashes ?? []).length; staff.totpRecoveryHashes = left; return { affected: hit ? 1 : 0 } } if (staff.totpLastStep == null || staff.totpLastStep < q._step) { Object.assign(staff, q._set); return { affected: 1 } } return { affected: 0 } } }; return q },
     }
     const audit = { record: async (a) => { audits.push(a) } }
     const svc = new TwoFactorService(repo, audit, { record: async (_a, e) => { audits.push(e) } })

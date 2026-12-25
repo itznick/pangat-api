@@ -22,6 +22,16 @@ export class TenantGuard implements CanActivate {
   constructor(private readonly dataSource: DataSource) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
+    try {
+      return await this.decide(context);
+    } catch (err) {
+      // An id that is not a UUID names nothing: the lookups below end at a uuid column, which refuses it with a database error
+      if ((err as any)?.code === '22P02') throw new NotFoundException('Resource not found');
+      throw err;
+    }
+  }
+
+  private async decide(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest();
     const user = request.user;
 

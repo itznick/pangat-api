@@ -1,4 +1,5 @@
 import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import helmet from 'helmet';
@@ -13,7 +14,9 @@ import { NoNullBytesGuard } from './common/guards/no-null-bytes.guard.js';
 import { trustProxySetting } from './common/trust-proxy.js';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule, { rawBody: true });
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, { rawBody: true });
+  // The default is 100 KB, half of what the menu CSV import accepts (IMPORT_MAX_BYTES), so larger menus were refused before being read
+  app.useBodyParser('json', { limit: '500kb' });
   const configService = app.get(ConfigService);
 
   // Behind a load balancer the real client is the address the balancer saw, never a value the client typed.

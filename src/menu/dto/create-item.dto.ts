@@ -49,6 +49,7 @@ export class ModifierGroupDto {
 
 export class CreateItemDto {
   @IsString()
+  @MaxLength(200, { message: 'A dish name can be at most 200 characters' })
   name: string;
 
   @IsOptional()
@@ -69,6 +70,7 @@ export class CreateItemDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(20, { message: 'The dish picture is an emoji (at most 20 characters)' })
   imageUrl?: string;
 
   @IsOptional()
@@ -90,6 +92,7 @@ export class CreateItemDto {
 export class UpdateItemDto {
   @IsOptional()
   @IsString()
+  @MaxLength(200, { message: 'A dish name can be at most 200 characters' })
   name?: string;
 
   @IsOptional()
@@ -112,6 +115,7 @@ export class UpdateItemDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(20, { message: 'The dish picture is an emoji (at most 20 characters)' })
   imageUrl?: string;
 
   @IsOptional()

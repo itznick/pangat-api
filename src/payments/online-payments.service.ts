@@ -415,7 +415,7 @@ export class OnlinePaymentsService implements OnModuleInit, OnlineRefunder {
       `SELECT p.id, p.order_id AS "orderId", p.status, p.method, p.amount_paise AS "amountPaise", p.refunded_paise AS "refundedPaise", p.mode, p.failure_reason AS "failureReason", p.created_at AS "createdAt", p.verified_at AS "verifiedAt", r.name AS "outletName"
          FROM order_payments p JOIN restaurants r ON r.id = p.restaurant_id
         WHERE p.organization_id = $1 AND ($3::uuid IS NULL OR p.restaurant_id = $3::uuid) ORDER BY p.created_at DESC LIMIT $2`,
-      [organizationId, Math.min(200, Math.max(1, limit)), onlyRestaurantId ?? null],
+      [organizationId, Math.min(200, Math.max(1, Math.trunc(limit) || 50)), onlyRestaurantId ?? null],
     );
     return rows.map((r: any) => ({ ...r, amountPaise: Number(r.amountPaise), refundedPaise: Number(r.refundedPaise) }));
   }

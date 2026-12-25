@@ -253,6 +253,10 @@ export class OrdersService {
         throw new BadRequestException('Cash on Delivery (COD) is only available for delivery orders.');
       }
     }
+    // The column holds 15 characters: a number typed with extra spaces or hyphens ("+91 987 654 3210") is kept without them
+    let customerPhone = dto.customerPhone?.trim() || null;
+    if (customerPhone && customerPhone.length > 15) customerPhone = customerPhone.replace(/[ -]/g, '');
+    if (customerPhone && customerPhone.length > 15) throw new BadRequestException('Enter a valid phone number');
 
     // Server-Side Verification: Do NOT trust client-supplied item names, prices, or modifier amounts.
     // Every dish and add-on is reloaded from the database (this outlet's, available, not deleted) and priced in whole paise.
@@ -291,7 +295,7 @@ export class OrdersService {
       consentVersion: hasPersonalData ? PRIVACY_POLICY_VERSION : null,
       consentAt: hasPersonalData ? new Date() : null,
       customerName: dto.customerName ? dto.customerName.trim() : null,
-      customerPhone: dto.customerPhone ? dto.customerPhone.trim() : null,
+      customerPhone,
       deliveryAddress: dto.deliveryAddress ? dto.deliveryAddress.trim() : null,
       deliveryInstructions: dto.deliveryInstructions ? dto.deliveryInstructions.trim() : null,
       deliveryFee: totals.deliveryFee,
@@ -468,8 +472,8 @@ export class OrdersService {
       return [];
     }
 
-    const page = Math.max(1, filters?.page || 1);
-    const limit = Math.min(100, Math.max(1, filters?.limit || 50));
+    const page = Math.min(1_000_000, Math.max(1, Math.trunc(filters?.page || 1)));
+    const limit = Math.min(100, Math.max(1, Math.trunc(filters?.limit || 50)));
     const skip = (page - 1) * limit;
 
     const query = this.orderRepo

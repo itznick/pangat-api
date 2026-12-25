@@ -28,7 +28,12 @@ export class HttpExceptionFilter implements ExceptionFilter {
     // Errors raised by the body parser (oversized / malformed JSON) are client errors carrying their own 4xx status
     const parserStatus = !(exception instanceof HttpException) ? (exception as any)?.status ?? (exception as any)?.statusCode : undefined;
     const clientParserError = typeof parserStatus === 'number' && parserStatus >= 400 && parserStatus < 500 && Boolean((exception as any)?.expose ?? (exception as any)?.type);
-    const status = clientParserError
+    // PostgreSQL class 22 ("data exception"): a value that does not fit its column (malformed id, too long, out of range, impossible date,
+    // broken Unicode). The caller's mistake, never a server fault
+    const badValue = !(exception instanceof HttpException) && /^22/.test(String((exception as any)?.code ?? '')) && Boolean((exception as any)?.driverError);
+    const status = badValue
+      ? HttpStatus.BAD_REQUEST
+      : clientParserError
       ? parserStatus
       : exception instanceof HttpException
         ? exception.getStatus()
@@ -59,6 +64,8 @@ export class HttpExceptionFilter implements ExceptionFilter {
                 ? (exRes as any).message ?? 'Request failed'
                 : String(exRes ?? 'Request failed'),
             ]
+        : badValue
+          ? ['One of the values sent is not valid (too long, out of range or not in the right format)']
         : clientParserError
           ? [parserStatus === 413 ? 'Request body is too large' : 'Malformed request body']
           : ['Internal server error'];

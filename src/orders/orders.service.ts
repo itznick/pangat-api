@@ -721,11 +721,14 @@ export class OrdersService {
     if (!Number.isFinite(rating)) throw new BadRequestException('A rating from 1 to 5 is required');
     order.feedback = {
       rating: Math.min(5, Math.max(1, Math.round(rating))),
-      tags: Array.isArray(dto.tags) ? dto.tags.slice(0, 8).map((t) => String(t).slice(0, 40)) : [],
-      comment: dto.comment ? String(dto.comment).slice(0, 500) : undefined,
+      tags: Array.isArray(dto.tags) ? dto.tags.filter((t) => typeof t === 'string').slice(0, 8).map((t) => t.slice(0, 40)) : [],
+      comment: typeof dto.comment === 'string' && dto.comment ? dto.comment.slice(0, 500) : undefined,
       submittedAt: new Date().toISOString(),
     };
-    return this.orderRepo.save(order);
+    // Only the review column: saving the whole order would write back the status and payment read above, undoing a payment or a kitchen
+    // update that landed in between (the guest is asked for a review at the very moment the bill is paid)
+    await this.orderRepo.update({ id: order.id }, { feedback: order.feedback });
+    return order;
   }
 
   async updateStatus(

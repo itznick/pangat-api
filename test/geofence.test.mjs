@@ -99,14 +99,14 @@ describe('Geofence: placing an order', () => {
   const dish = { id: 'm1', restaurantId: 'r1', name: 'Misal Pav', price: 100, isAvailable: true, modifiers: [] };
   function harness(geofence) {
     const outlet = { id: 'r1', slug: 'cafe', name: 'Cafe', organizationId: null, gstPercentage: 5, serviceChargePercentage: 0, operations: { geofence } };
-    const table = { id: 't1', restaurantId: 'r1', tableNumber: 'T01', status: 'VACANT' };
+    const table = { id: 't1', restaurantId: 'r1', tableNumber: 'T01', status: 'VACANT', qrToken: 'table-key' };
     const saved = [];
     const orders = { findOne: async ({ where }) => saved.find((o) => o.idempotencyKey === where.idempotencyKey) ?? null, create: (x) => x, save: async (x) => { saved.push(x); return x; } };
     const ds = { transaction: async (cb) => cb({ getRepository: () => orders, query: async () => [] }) };
     const s = new OrdersService(orders, { create: (x) => x }, { findOne: async () => outlet }, { findOne: async () => table, find: async () => [table], save: async (t) => t }, { findOne: async () => dish }, {}, { emitNewOrder() {}, emitTableStatus() {} }, {}, ds);
     return { s, saved };
   }
-  const order = (over = {}) => ({ restaurantSlug: 'cafe', orderType: 'DINE_IN', tableNumber: 'T01', items: [{ menuItemId: 'm1', quantity: 1 }], ...over });
+  const order = (over = {}) => ({ restaurantSlug: 'cafe', orderType: 'DINE_IN', tableNumber: 'T01', tableKey: 'table-key', items: [{ menuItemId: 'm1', quantity: 1 }], ...over });
 
   it('a photographed QR cannot order from home, and the guest at the table can', async () => {
     const { s, saved } = harness(fence());

@@ -63,6 +63,17 @@ export class Order {
   @Column({ name: 'customer_phone', type: 'varchar', length: 15, nullable: true })
   customerPhone: string | null;
 
+  /** The guest's email, confirmed with a code before the order was accepted (see guest-verification). NULL on staff walk-ins and old orders. */
+  @Column({ name: 'customer_email', type: 'varchar', length: 180, nullable: true })
+  customerEmail: string | null;
+
+  /** When and how the guest proved who they are. The channel says WHAT was proved: 'EMAIL' confirms the address, not the mobile number. */
+  @Column({ name: 'contact_verified_at', type: 'timestamptz', nullable: true })
+  contactVerifiedAt: Date | null;
+
+  @Column({ name: 'contact_channel', type: 'varchar', length: 10, nullable: true })
+  contactChannel: string | null;
+
   /** Statutory serial number, issued when the bill is paid (CGST Rule 46). Never changes once issued. */
   @Column({ name: 'bill_number', type: 'varchar', length: 16, nullable: true })
   billNumber: string | null;

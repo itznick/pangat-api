@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import pg from 'pg';
 import { io } from 'socket.io-client';
+import { tableKey } from './support/table-key.mjs';
 
 const API = process.env.UAT_API || 'http://localhost:4000/api/v1';
 const WS = API.replace(/\/api\/v1$/, '');
@@ -69,7 +70,7 @@ const got = (rec, name) => rec.events.filter((e) => e.name === name);
 async function until(fn, ms = 6000, step = 100) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await fn()) return true; await sleep(step); } return false; }
 async function guestOrder(slug) {
   const m = (await call('GET', `/menu/public/${slug}`)).data.items[0];
-  const r = await call('POST', '/orders', { headers: { 'x-idempotency-key': idem() }, body: { restaurantSlug: slug, orderType: 'DINE_IN', tableNumber: 'T01', customerName: 'Secret Guest', customerPhone: '9123456789', consentAccepted: true, paymentMethod: 'PAY_AT_COUNTER', items: [{ menuItemId: m.id, name: m.name, price: Number(m.price), quantity: 1 }] } });
+  const r = await call('POST', '/orders', { headers: { 'x-idempotency-key': idem() }, body: { restaurantSlug: slug, orderType: 'DINE_IN', tableNumber: 'T01', tableKey: await tableKey(slug, 'T01'), customerName: 'Secret Guest', customerPhone: '9123456789', consentAccepted: true, paymentMethod: 'PAY_AT_COUNTER', items: [{ menuItemId: m.id, name: m.name, price: Number(m.price), quantity: 1 }] } });
   assert.equal(r.status, 201, JSON.stringify(r.body));
   return r.data;
 }

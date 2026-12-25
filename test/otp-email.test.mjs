@@ -23,11 +23,16 @@ function fakeDb() {
         rows.push({ id: rows.length + 1, purpose: p[0], identifier: p[1], code_hash: p[2], expires_at: +p[3], attempts: 0, consumed_at: null, created_at: Date.now() })
         return []
       }
-      if (sql.includes('SELECT id, code_hash, attempts')) {
+      if (sql.includes('SELECT id, code_hash FROM')) {
         const r = rows.filter((x) => x.purpose === p[0] && x.identifier === p[1] && !x.consumed_at && x.expires_at > Date.now()).sort((a, b) => b.id - a.id)[0]
         return r ? [r] : []
       }
-      if (sql.includes('attempts = attempts + 1')) { rows.find((r) => r.id === p[0]).attempts++; return [] }
+      if (sql.includes('attempts = attempts + 1')) {
+        const r = rows.find((x) => x.id === p[0] && x.attempts < p[1])
+        if (!r) return [[], 0]
+        r.attempts++
+        return [[{ id: r.id }], 1]
+      }
       if (sql.includes('RETURNING id')) {
         const r = rows.find((x) => x.id === p[0] && !x.consumed_at)
         if (!r) return [[], 0]
@@ -79,6 +84,24 @@ describe('OtpService', () => {
     for (const r of db.rows) r.created_at -= 120_000
     for (let i = 0; i < 5; i++) { await otp.issue('LOGIN', 'x@y.com').catch(() => {}); db.rows.forEach((r) => (r.created_at -= 120_000)) }
     await assert.rejects(() => otp.issue('LOGIN', 'x@y.com'), (e) => e.getStatus() === 429)
+  })
+  it('guesses sent at the same moment share the five attempts, they do not each get their own', async () => {
+    await otp.issue('ORDER', 'a@b.com'); const code = codeFromMail()
+    let compared = 0
+    const slow = { query: async (sql, p) => { const r = await db.query(sql, p); if (sql.includes('attempts = attempts + 1') && r[1] === 1) compared++; await new Promise((ok) => setTimeout(ok, 5)); return r } }
+    const other = new OtpService(slow, mailer); const wrong = code === '000000' ? '111111' : '000000'
+    assert.deepEqual(new Set(await Promise.all(Array.from({ length: 30 }, () => other.verify('ORDER', 'a@b.com', wrong)))), new Set([false]))
+    assert.equal(compared, OTP_MAX_ATTEMPTS)
+    assert.equal(await otp.verify('ORDER', 'a@b.com', code), false)
+  })
+  it('two requests at the same moment send one email', async () => {
+    const r = await Promise.allSettled(Array.from({ length: 5 }, () => otp.issue('ORDER', 'a@b.com')))
+    assert.equal(sent.length, 1); assert.equal(r.filter((x) => x.status === 'rejected' && x.reason.getStatus() === 429).length, 4)
+  })
+  it('an order code never talks about passwords or signing in, and names the restaurant', async () => {
+    await otp.issue('ORDER', 'a@b.com', null, { subject: 'Your order code for Cafe One', lead: 'Order at Cafe One' })
+    assert.equal(sent[0].subject, 'Your order code for Cafe One'); assert.doesNotMatch(sent[0].textContent, /password|sign in/i); assert.match(sent[0].textContent, /Cafe One/)
+    await otp.issue('LOGIN', 'a@b.com'); assert.match(sent[1].textContent, /without your password/)
   })
   it('reports a failed delivery instead of pretending', async () => {
     const bad = new OtpService(db, { async sendTransactionalEmail() { return { delivered: false, provider: 'none' } } })

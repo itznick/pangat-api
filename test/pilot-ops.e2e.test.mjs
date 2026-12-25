@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import net from 'node:net';
 import pg from 'pg';
+import { tableKey } from './support/table-key.mjs';
 
 const API = process.env.UAT_API || 'http://localhost:4000/api/v1';
 const DB = process.env.DATABASE_URL || 'postgres://postgres:pg@localhost:5432/pangat';
@@ -282,7 +283,7 @@ describe('Go-live checklist reflects real state', () => {
     assert.equal((await call('POST', '/auth/kds-pin-login', { body: { pinCode: '2468', outletSlug: o.slug } })).status, 200);
     assert.equal(step(await ready(), 'kdsOpened').status, 'DONE');
     const menu = (await call('GET', `/menu/public/${o.slug}`)).data; const it = menu.items[0];
-    const ord = await call('POST', '/orders', { headers: { 'x-idempotency-key': `gl-${run}` }, body: { restaurantSlug: o.slug, orderType: 'DINE_IN', tableNumber: '01', paymentMethod: 'PAY_AT_COUNTER', items: [{ menuItemId: it.id, name: it.name, price: Number(it.price), quantity: 1 }] } });
+    const ord = await call('POST', '/orders', { headers: { 'x-idempotency-key': `gl-${run}` }, body: { restaurantSlug: o.slug, orderType: 'DINE_IN', tableNumber: '01', tableKey: await tableKey(o.slug, '01'), paymentMethod: 'PAY_AT_COUNTER', items: [{ menuItemId: it.id, name: it.name, price: Number(it.price), quantity: 1 }] } });
     assert.equal(ord.status, 201, JSON.stringify(ord.body));
     assert.equal(step(await ready(), 'testOrder').status, 'DONE');
     assert.equal(step(await ready(), 'testCompleted').status, 'TODO');

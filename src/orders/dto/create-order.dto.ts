@@ -139,7 +139,8 @@ export class CreateOrderDto {
   @IsEnum(PaymentMethod)
   paymentMethod?: PaymentMethod;
 
-  @ValidateIf((o) => o.orderType === OrderType.DELIVERY || given(o.customerPhone))
+  /** A delivery needs one, checked in the service: a guest who confirmed a code has given it there (see verificationToken). */
+  @ValidateIf((o) => given(o.customerPhone))
   @IsString()
   @IsNotEmpty()
   @Matches(/^\+?[0-9][0-9 -]{6,18}$/, { message: 'Enter a valid phone number' })
@@ -157,6 +158,18 @@ export class CreateOrderDto {
   @IsOptional()
   @IsBoolean()
   addServiceCharge?: boolean;
+
+  /** The secret part of the table's QR code. A guest's dine-in order needs it; staff orders do not. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  tableKey?: string;
+
+  /** Proof that the guest confirmed the code sent to them, from POST /guest-verification/confirm. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  verificationToken?: string;
 
   /** Needed only when the outlet limits ordering to guests who are there. */
   @IsOptional()

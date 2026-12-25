@@ -6,7 +6,7 @@ import { StaffRole } from '../common/enums/index.js';
  * (this includes the shared Kitchen Station account), so a kitchen tablet can never leak them.
  */
 const KITCHEN_HIDDEN = [
-  'customerPhone', 'deliveryAddress', 'deliveryInstructions', 'trackingToken', 'idempotencyKey', 'deliveryFee',
+  'customerPhone', 'customerEmail', 'contactVerifiedAt', 'contactChannel', 'deliveryAddress', 'deliveryInstructions', 'trackingToken', 'idempotencyKey', 'deliveryFee',
   'subtotal', 'gstAmount', 'serviceChargeAmount', 'serviceChargePercent', 'serviceChargeIncluded', 'gstPercent', 'totalAmount',
   'paymentMethod', 'paymentStatus', 'settledAt', 'refundAmount', 'refundReason', 'refundedAt', 'refundedByStaffId',
   'billNumber', 'creditNoteNumber', 'feedback',
@@ -44,7 +44,8 @@ export const redactOrdersFor = <T extends Record<string, any>>(user: any, orders
  * What the order room and the review endpoint may tell the person who placed the order: their order, without the outlet's own record
  * (owner's email and phone, tax details, an unconfirmed UPI ID, internal rules) and without our bookkeeping and staff ids (T-018).
  */
-const GUEST_HIDDEN = ['idempotencyKey', 'requestHash', 'version', 'dispatchedByStaffId', 'cancelledByStaffId', 'refundedByStaffId', 'refundReason'] as const;
+const GUEST_HIDDEN = ['idempotencyKey', 'requestHash', 'version', 'dispatchedByStaffId', 'cancelledByStaffId', 'refundedByStaffId', 'refundReason',
+  'customerPhone', 'customerEmail', 'contactVerifiedAt', 'contactChannel'] as const; // the tracking link gets shared around the table: no contact details on it
 
 export function redactForGuest<T extends Record<string, any>>(order: T): T {
   if (!order || typeof order !== 'object') return order;

@@ -22,6 +22,7 @@ import { InventoryModule } from './inventory/inventory.module.js';
 import { SubscriptionsModule } from './subscriptions/subscriptions.module.js';
 import { PaymentsModule } from './payments/payments.module.js';
 import { PlatformModule } from './platform/platform.module.js';
+import { GuestVerificationModule } from './guest-verification/guest-verification.module.js';
 import { PrivacyModule } from './privacy/privacy.module.js';
 
 @Module({
@@ -95,6 +96,7 @@ import { PrivacyModule } from './privacy/privacy.module.js';
     SubscriptionsModule,
     PaymentsModule,
     PlatformModule,
+    GuestVerificationModule,
     PrivacyModule,
     ReportsModule,
   ],

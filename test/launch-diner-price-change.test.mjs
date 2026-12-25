@@ -6,7 +6,7 @@ import { OrdersService } from '../dist/orders/orders.service.js';
 function outlet() {
   const saved = [];
   const dish = { id: 'item-1', restaurantId: 'r1', name: 'Thali', price: 250, isAvailable: true, modifiers: [] };
-  const table = { id: 't1', restaurantId: 'r1', tableNumber: 'T01', status: 'VACANT' };
+  const table = { id: 't1', restaurantId: 'r1', tableNumber: 'T01', status: 'VACANT', qrToken: 'table-key' };
   const restaurant = { id: 'r1', slug: 'pune', name: 'Pune', gstPercentage: 5 };
   const orderRepo = {
     findOne: async ({ where }) => saved.find((o) => where.idempotencyKey && o.idempotencyKey === where.idempotencyKey) ?? null,
@@ -22,7 +22,7 @@ function outlet() {
     { emitOrderStatus() {}, emitOrderUpdated() {}, emitOrderPaid() {}, emitTableStatus() {}, emitNewOrder() {} },
     { record: async (d) => d }, { transaction: async (cb) => cb(em) },
   );
-  const order = (key, expectedTotal) => service.create({ restaurantSlug: 'pune', orderType: 'DINE_IN', tableNumber: 'T01', items: [{ menuItemId: 'item-1', quantity: 1 }], ...(expectedTotal === undefined ? {} : { expectedTotal }) }, key);
+  const order = (key, expectedTotal) => service.create({ restaurantSlug: 'pune', orderType: 'DINE_IN', tableNumber: 'T01', tableKey: 'table-key', items: [{ menuItemId: 'item-1', quantity: 1 }], ...(expectedTotal === undefined ? {} : { expectedTotal }) }, key);
   return { order, saved, dish };
 }
 

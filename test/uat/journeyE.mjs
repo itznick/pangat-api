@@ -1,11 +1,11 @@
 import { chromium, newPage, login, shot, check, results, BASE } from './ui.mjs';
-import * as S from './seed.mjs'; import fs from 'node:fs';
+import { tableKey } from '../support/table-key.mjs'; import * as S from './seed.mjs'; import fs from 'node:fs';
 const st=JSON.parse(fs.readFileSync('/tmp/uat_state.json')); const pl=JSON.parse(fs.readFileSync('/tmp/uatBC_state.json'));
 const adm=await S.adminToken(st.run+'f');
 await S.db.query(`UPDATE organization_subscriptions SET plan_id=(SELECT id FROM subscription_plans WHERE code=$2),status='ACTIVE',current_period_end=now()+interval '30 days',cancel_at_period_end=false WHERE organization_id=$1`,[st.orgId,pl.withKds.code]);
 // an in-flight order BEFORE expiry
 const menu=(await S.call('GET',`/menu/public/${st.slug}`)).data; const it=menu.items[0];
-const live=await S.call('POST','/orders',{headers:{'x-idempotency-key':'e-'+Math.random()},body:{restaurantSlug:st.slug,orderType:'DINE_IN',tableNumber:'T03',customerName:'Guest',consentAccepted:true,paymentMethod:'PAY_AT_COUNTER',items:[{menuItemId:it.id,name:it.name,price:Number(it.price),quantity:1}]}});
+const live=await S.call('POST','/orders',{headers:{'x-idempotency-key':'e-'+Math.random()},body:{restaurantSlug:st.slug,orderType:'DINE_IN',tableNumber:'T03',tableKey:await tableKey(st.slug,'T03'),customerName:'Guest',consentAccepted:true,paymentMethod:'PAY_AT_COUNTER',items:[{menuItemId:it.id,name:it.name,price:Number(it.price),quantity:1}]}});
 console.log('live order',live.status,live.data?.id);
 const browser=await chromium.launch(); const p=await newPage(browser);
 // expire through the platform API (it invalidates the access cache immediately)

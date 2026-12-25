@@ -16,7 +16,7 @@ function createMockOrdersService(initialOrders = [], options = {}) {
   const emittedEvents = [];
 
   const tables = options.tables || [
-    { id: 'tbl-1', restaurantId: 'rest-uuid-1', tableNumber: 'T01', status: TableStatus.VACANT },
+    { id: 'tbl-1', restaurantId: 'rest-uuid-1', tableNumber: 'T01', status: TableStatus.VACANT, qrToken: 'table-key' },
     { id: 'tbl-2', restaurantId: 'rest-uuid-1', tableNumber: 'T02', status: TableStatus.VACANT },
   ];
 
@@ -61,7 +61,7 @@ function createMockOrdersService(initialOrders = [], options = {}) {
 
   const mockTableRepo = {
     findOne: async ({ where }) => {
-      return tables.find((t) => t.restaurantId === where.restaurantId && t.tableNumber === where.tableNumber) || null;
+      return tables.find((t) => (where.id ? t.id === where.id : t.restaurantId === where.restaurantId && t.tableNumber === where.tableNumber)) || null;
     },
     find: async ({ where }) => {
       return tables.filter((t) => t.restaurantId === where.restaurantId);
@@ -135,6 +135,7 @@ describe('Feature 2 — Suite 1: Order Types & Table Assignment Validation', () 
       restaurantSlug: 'pangat-pune',
       orderType: OrderType.DINE_IN,
       tableNumber: 'T01',
+      tableKey: 'table-key',
       items: [{ menuItemId: 'item-1', name: 'Thali Special', price: 250, quantity: 2 }],
     }, 'idem-101');
 
@@ -323,6 +324,7 @@ describe('Feature 2 — Suite 2: Delivery Workflow, Verification & Fee Security'
           restaurantSlug: 'pangat-pune',
           orderType: OrderType.DINE_IN,
           tableNumber: 'T01',
+          tableKey: 'table-key',
           paymentMethod: PaymentMethod.COD,
           items: [{ menuItemId: 'item-1', name: 'Thali Special', price: 200, quantity: 1 }],
         }, 'idem-cod-03'),

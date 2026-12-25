@@ -38,8 +38,9 @@ export class TablesController {
   async findAll(
     @Query('restaurantId') restaurantId?: string,
     @Query('restaurantSlug') restaurantSlug?: string,
+    @Req() req?: any,
   ) {
-    const tables = await this.tablesService.findAll(restaurantId, restaurantSlug);
+    const tables = await this.tablesService.findAll(restaurantId, restaurantSlug, req?.user);
     return withMessage(tables, 'Tables retrieved successfully');
   }
 
@@ -78,6 +79,15 @@ export class TablesController {
   async createTable(@Body() dto: CreateTableDto, @Req() req: any) {
     const created = await this.tablesService.create(dto, req?.user);
     return withMessage(created, `Table '${created.tableNumber}' added to floor successfully`);
+  }
+
+  /** New QR code for a table; the old printed one stops taking orders. Owners and managers. */
+  @Post(':id/new-qr')
+  @UseGuards(JwtAuthGuard, RolesGuard, UuidInputGuard, TenantGuard)
+  @Roles(StaffRole.SUPER_OWNER, StaffRole.STORE_MANAGER)
+  async renewQr(@Param('id') id: string, @Req() req: any) {
+    const table = await this.tablesService.renewKey(id, req?.user?.restaurantId, req?.user);
+    return withMessage(table, `Table '${table.tableNumber}' has a new QR code. Print it and replace the old card.`);
   }
 
   /** Remove table: Allowed for Owners and Managers */

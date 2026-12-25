@@ -11,6 +11,7 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import pg from 'pg';
+import { tableKey } from './support/table-key.mjs';
 
 const API = process.env.UAT_API || 'http://localhost:4000/api/v1';
 const DB = process.env.DATABASE_URL || 'postgres://postgres:pg@localhost:5432/pangat';
@@ -42,7 +43,8 @@ async function hire(role) {
 const tables = ['01', '02', '03'];
 async function order(extra = {}) {
   // spread over several tables: the public ordering flood limit is per table (6 per 5 minutes) and per outlet
-  const r = await call('POST', '/orders', { headers: { 'x-idempotency-key': `rl-${run}-${++seq}` }, body: { restaurantSlug: slug, orderType: 'DINE_IN', tableNumber: tables[seq % tables.length], paymentMethod: 'PAY_AT_COUNTER', items: [{ menuItemId: menuItem.id, name: menuItem.name, price: Number(menuItem.price), quantity: 1 }], ...extra } });
+  const table = tables[++seq % tables.length];
+  const r = await call('POST', '/orders', { headers: { 'x-idempotency-key': `rl-${run}-${seq}` }, body: { restaurantSlug: slug, orderType: 'DINE_IN', tableNumber: table, tableKey: await tableKey(slug, table), paymentMethod: 'PAY_AT_COUNTER', items: [{ menuItemId: menuItem.id, name: menuItem.name, price: Number(menuItem.price), quantity: 1 }], ...extra } });
   assert.equal(r.status, 201, JSON.stringify(r.body));
   return r.data.id;
 }

@@ -6,6 +6,7 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import pg from 'pg';
+import { tableKey } from './support/table-key.mjs';
 
 const API = process.env.UAT_API || 'http://localhost:4000/api/v1';
 const DB = process.env.DATABASE_URL || 'postgres://postgres:pg@localhost:5432/pangat';
@@ -69,7 +70,10 @@ describe('Authorised staff keep working, each within their own outlet', () => {
       const t = await call('GET', `/tables?restaurantId=${A.outlet.id}`, { token });
       assert.equal(t.status, 200, `${role} tables: ${JSON.stringify(t.body)}`);
       assert.equal(t.data.length, 3);
-      assert.deepEqual(Object.keys(t.data[0]).sort(), ['createdAt', 'id', 'qrCodeUrl', 'restaurantId', 'status', 'tableNumber', 'updatedAt']);
+      // only those who print the QR cards get the keys
+      const printsQr = ['OWNER', 'STORE_MANAGER'].includes(role);
+      assert.deepEqual(Object.keys(t.data[0]).sort(), ['createdAt', 'id', 'qrCodeUrl', ...(printsQr ? ['qrToken'] : []), 'restaurantId', 'status', 'tableNumber', 'updatedAt']);
+      assert.equal(/[?&]k=/.test(t.data[0].qrCodeUrl), printsQr, role);
       assert.equal((await call('GET', `/tables?restaurantSlug=${A.slug}`, { token })).status, 200, `${role} by slug`);
       assert.equal((await call('GET', `/tables/${t.data[0].id}`, { token })).status, 200, `${role} single`);
       const m = await call('GET', `/menu/items?restaurantId=${A.outlet.id}`, { token });
@@ -151,7 +155,7 @@ describe('The public diner journey is unchanged', () => {
     assert.ok(menu.data.items.length > 0);
     assert.equal((await call('GET', `/restaurants/${A.slug}`)).status, 200);
     const it0 = menu.data.items[0];
-    const placed = await call('POST', '/orders', { headers: { 'x-idempotency-key': idem() }, body: { restaurantSlug: A.slug, orderType: 'DINE_IN', tableNumber: 'T01', customerName: 'Guest', consentAccepted: true, paymentMethod: 'PAY_AT_COUNTER', items: [{ menuItemId: it0.id, name: it0.name, price: Number(it0.price), quantity: 1 }] } });
+    const placed = await call('POST', '/orders', { headers: { 'x-idempotency-key': idem() }, body: { restaurantSlug: A.slug, orderType: 'DINE_IN', tableNumber: 'T01', tableKey: await tableKey(A.slug, 'T01'), customerName: 'Guest', consentAccepted: true, paymentMethod: 'PAY_AT_COUNTER', items: [{ menuItemId: it0.id, name: it0.name, price: Number(it0.price), quantity: 1 }] } });
     assert.equal(placed.status, 201, JSON.stringify(placed.body));
     const token = placed.data.trackingToken;
     assert.ok(token, 'the diner receives a tracking token');

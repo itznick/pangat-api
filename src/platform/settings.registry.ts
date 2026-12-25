@@ -69,6 +69,7 @@ export const SETTINGS: SettingDef[] = [
   { key: 'notifications.event.PAYMENT_FAILED', group: 'notifications', label: 'Subscription payment failed', type: 'boolean', default: true },
   { key: 'notifications.event.SUBSCRIPTION_EXPIRED', group: 'notifications', label: 'Subscription expired', type: 'boolean', default: true },
   { key: 'notifications.event.WEBHOOK_FAILURE', group: 'notifications', label: 'Webhook rejected or failed', type: 'boolean', default: true },
+  { key: 'notifications.event.GUEST_CODES_FAILING', group: 'notifications', label: 'Guests are not receiving order codes', type: 'boolean', default: true },
   { key: 'notifications.event.SUPPORT_TICKET', group: 'notifications', label: 'New support ticket', type: 'boolean', default: true },
 
   { key: 'gateway.razorpayKeyId', group: 'gateway', label: 'Razorpay Key ID', type: 'string', default: null, help: 'Starts with rzp_test_ (test mode) or rzp_live_ (live mode). Overrides the RAZORPAY_KEY_ID environment variable when set. Not secret, but only the Key Secret below can charge anyone.' },
@@ -100,6 +101,7 @@ export const SETTINGS: SettingDef[] = [
   { key: 'security.adminLoginOtp', group: 'security', label: 'Email code for platform admin sign-in', type: 'boolean', default: false, help: 'Platform admins must also enter a 6-digit code emailed to them. Only enforced while an email provider is configured, so a missing provider can never lock everyone out.' },
   { key: 'security.adminTotpRequired', group: 'security', label: 'Require an authenticator app for platform admins', type: 'boolean', default: false, help: 'Platform admins without two-factor can only open the set-up screen until they turn it on. Turn this on once every admin has set it up (or can).' },
   { key: 'security.signupEmailOtp', group: 'security', label: 'Verify email on self-service sign-up', type: 'boolean', default: false, help: 'New restaurants must confirm their owner email with a 6-digit code before the account is created. Only enforced while an email provider is configured.' },
+  { key: 'security.guestOrderOtp', group: 'security', label: 'Guests confirm an emailed code before ordering', type: 'boolean', default: true, help: 'A guest enters their mobile number and email, and the order reaches the kitchen only after they type the 6-digit code emailed to them. Staff walk-in orders are not affected. Only enforced while an email provider is configured. Switch it off if your email provider is down or its daily limit is used up, otherwise guests cannot order.' },
   { key: 'security.lockoutMinutes', group: 'security', label: 'Lockout duration (minutes)', type: 'number', default: 15, min: 1, max: 1440 },
 ];
 

@@ -7,7 +7,7 @@
 
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, EntityManager, Repository } from 'typeorm';
 import { Coupon } from './entities/coupon.entity.js';
 import { SubscriptionPlan } from './entities/subscription-plan.entity.js';
 import { CreateCouponDto, UpdateCouponDto } from './dto/coupon.dto.js';
@@ -29,6 +29,9 @@ export function discountedCycles(c: Pick<Coupon, 'duration' | 'durationCycles'>)
 }
 
 export const normalizeCouponCode = (code: unknown) => String(code ?? '').trim().toUpperCase();
+
+/** An unfinished checkout keeps a place for a day; one whose mandate is registered keeps it until it starts (end of trial or of the paid period). */
+const HOLDS_A_PLACE = `(status = 'AUTHENTICATED' OR (status = 'CREATED' AND created_at > now() - interval '24 hours'))`;
 
 export interface CouponApplication {
   coupon: Coupon;
@@ -52,9 +55,12 @@ export class CouponsService {
   /**
    * Decide whether `code` can be used by `organizationId` on `plan` right now and how much it takes off.
    * Every refusal is a plain-language 400. `listBasePaise` is the plan price before GST.
+   * With `lockWith` (a transaction) the coupon row is locked first, so the count of places left stays true until that transaction ends.
    */
-  async validate(code: string, organizationId: string, plan: SubscriptionPlan, listBasePaise: number, now = new Date()): Promise<CouponApplication> {
-    const coupon = await this.findByCode(code);
+  async validate(code: string, organizationId: string, plan: SubscriptionPlan, listBasePaise: number, now = new Date(), lockWith?: EntityManager): Promise<CouponApplication> {
+    const db = lockWith ?? this.dataSource;
+    // every query on the caller's one connection when inside its transaction (T-074)
+    const coupon = lockWith ? await lockWith.getRepository(Coupon).findOne({ where: { code: normalizeCouponCode(code) } }) : await this.findByCode(code);
     const nope = (why: string) => new BadRequestException({ message: why, code: 'COUPON_INVALID' });
     // unknown, switched off and private-to-someone-else all read the same: a code is not a secret to enumerate
     if (!coupon || !coupon.isActive) throw nope('This coupon code is not valid.');
@@ -67,14 +73,18 @@ export class CouponsService {
     if (intervals.length && !intervals.includes(String(plan.billingInterval))) throw nope(`This coupon only applies to ${intervals.map((i) => i.toLowerCase()).join(' / ')} plans.`);
 
     if (coupon.maxRedemptions != null) {
-      const [r] = await this.dataSource.query(
+      if (lockWith) {
+        const [locked] = await lockWith.query(`SELECT redemption_count FROM coupons WHERE id = $1 FOR UPDATE`, [coupon.id]);
+        coupon.redemptionCount = Number(locked?.redemption_count ?? coupon.redemptionCount);
+      }
+      const [r] = await db.query(
         `SELECT COUNT(*)::int AS pending FROM subscription_checkouts
-          WHERE coupon_id = $1 AND status IN ('CREATED','AUTHENTICATED') AND created_at > now() - interval '24 hours' AND organization_id <> $2`,
+          WHERE coupon_id = $1 AND ${HOLDS_A_PLACE} AND organization_id <> $2`,
         [coupon.id, organizationId],
       );
       if (Number(coupon.redemptionCount) + Number(r?.pending ?? 0) >= coupon.maxRedemptions) throw nope('This coupon has been fully redeemed.');
     }
-    const [mine] = await this.dataSource.query(`SELECT COUNT(*)::int AS n FROM coupon_redemptions WHERE coupon_id = $1 AND organization_id = $2`, [coupon.id, organizationId]);
+    const [mine] = await db.query(`SELECT COUNT(*)::int AS n FROM coupon_redemptions WHERE coupon_id = $1 AND organization_id = $2`, [coupon.id, organizationId]);
     if (Number(mine?.n ?? 0) >= coupon.perOrgLimit) throw nope('You have already used this coupon.');
 
     const discountPaise = discountPaiseFor(coupon, listBasePaise);
@@ -87,7 +97,7 @@ export class CouponsService {
   async list() {
     const rows = await this.repo.find({ order: { createdAt: 'DESC' } });
     const pending: { coupon_id: string; n: number }[] = await this.dataSource.query(
-      `SELECT coupon_id, COUNT(*)::int AS n FROM subscription_checkouts WHERE coupon_id IS NOT NULL AND status IN ('CREATED','AUTHENTICATED') AND created_at > now() - interval '24 hours' GROUP BY coupon_id`,
+      `SELECT coupon_id, COUNT(*)::int AS n FROM subscription_checkouts WHERE coupon_id IS NOT NULL AND ${HOLDS_A_PLACE} GROUP BY coupon_id`,
     );
     const pend = new Map(pending.map((p) => [p.coupon_id, p.n]));
     return rows.map((c) => ({ ...c, pendingCheckouts: pend.get(c.id) ?? 0 }));

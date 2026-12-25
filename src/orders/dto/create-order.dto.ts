@@ -8,6 +8,7 @@ import {
   IsInt,
   IsNotEmpty,
   IsNumber,
+  IsObject,
   IsOptional,
   IsString,
   Matches,
@@ -80,6 +81,23 @@ export class CreateOrderItemDto {
   notes?: string;
 }
 
+/** Where the guest's phone says it is. Used once, to decide whether they are at the restaurant; never stored (see restaurants/geofence.ts). */
+export class GuestLocationDto {
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
+  latitude: number;
+
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
+  longitude: number;
+
+  @IsNumber()
+  @Min(0)
+  accuracyMeters: number;
+}
+
 export class CreateOrderDto {
   @IsString()
   @IsNotEmpty()
@@ -139,6 +157,13 @@ export class CreateOrderDto {
   @IsOptional()
   @IsBoolean()
   addServiceCharge?: boolean;
+
+  /** Needed only when the outlet limits ordering to guests who are there. */
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => GuestLocationDto)
+  location?: GuestLocationDto;
 
   /**
    * The total the guest was shown, in rupees. Never used for pricing: when the bill would come out higher (a price or tax changed

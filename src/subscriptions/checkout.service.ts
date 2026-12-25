@@ -57,6 +57,8 @@ export interface CheckoutHooks {
   onGatewayEvent(event: string, razorpaySubscriptionId: string, ctx: { subEntity?: any; paymentEntity?: any; eventId: string }): Promise<void>;
   afterCharge(sub: OrganizationSubscription & { plan: SubscriptionPlan }): Promise<void>;
   hasPendingReplacement(organizationId: string): Promise<boolean>;
+  /** null = this gateway subscription was not made by one of our checkouts; START_DUE = registered, and its first payment is due */
+  checkoutState(razorpaySubscriptionId: string): Promise<'START_DUE' | 'OTHER' | null>;
   gatewayReady(): boolean;
   cancelAtGateway(razorpaySubscriptionId: string, atCycleEnd: boolean): Promise<void>;
   describePending(organizationId: string): Promise<Record<string, unknown> | null>;
@@ -250,25 +252,30 @@ export class CheckoutService implements OnModuleInit, CheckoutHooks {
     if (reuse) return this.checkoutPayload(reuse, plan);
 
     const variant = await this.ensureVariant(plan, p.totalPaise);
-    const checkout = await this.checkoutRepo.save(
-      this.checkoutRepo.create({
-        organizationId,
-        planId: plan.id,
-        couponId: app?.coupon.id ?? null,
-        couponCode: app?.coupon.code ?? null,
-        status: 'CREATED',
-        razorpayPlanId: variant.razorpayPlanId,
-        replacesRazorpaySubscriptionId: replaces,
-        listBasePaise: p.listBasePaise,
-        discountPaise: p.discountPaise,
-        basePaise: p.basePaise,
-        taxPercentage: p.taxPercentage,
-        totalPaise: p.totalPaise,
-        couponCycles: app ? app.cycles : null,
-        startAt,
-        createdBy: (actor?.email || 'owner').slice(0, 120),
-      }),
-    );
+    const draft = this.checkoutRepo.create({
+      organizationId,
+      planId: plan.id,
+      couponId: app?.coupon.id ?? null,
+      couponCode: app?.coupon.code ?? null,
+      status: 'CREATED',
+      razorpayPlanId: variant.razorpayPlanId,
+      replacesRazorpaySubscriptionId: replaces,
+      listBasePaise: p.listBasePaise,
+      discountPaise: p.discountPaise,
+      basePaise: p.basePaise,
+      taxPercentage: p.taxPercentage,
+      totalPaise: p.totalPaise,
+      couponCycles: app ? app.cycles : null,
+      startAt,
+      createdBy: (actor?.email || 'owner').slice(0, 120),
+    });
+    // The last places of a coupon are taken under a lock, so two restaurants at once cannot both get the last one
+    const checkout = app
+      ? await this.dataSource.transaction(async (em) => {
+          await this.coupons.validate(dto.couponCode!, organizationId, plan, listBase(plan), new Date(), em);
+          return em.save(SubscriptionCheckout, draft);
+        })
+      : await this.checkoutRepo.save(draft);
 
     try {
       const count = plan.billingInterval === BillingInterval.YEARLY ? Number(getSetting('billing.cyclesYearly') ?? 10) : Number(getSetting('billing.cyclesMonthly') ?? 120);
@@ -332,9 +339,11 @@ export class CheckoutService implements OnModuleInit, CheckoutHooks {
       await this.audit(organizationId, 'CHECKOUT_SIGNATURE_REJECTED', 'SYSTEM', 'Payment confirmation had an invalid signature', undefined, { checkoutId: checkout.id });
       throw new BadRequestException({ message: 'We could not verify that payment. If money was taken it will be matched automatically within a few minutes.', code: 'BAD_SIGNATURE' });
     }
+    // Column updates, not a save of the row read above: the webhook may have activated this checkout in the meantime
     checkout.razorpayPaymentId = dto.razorpay_payment_id;
-    if (checkout.status === 'CREATED') checkout.status = 'AUTHENTICATED';
-    await this.checkoutRepo.save(checkout);
+    await this.checkoutRepo.update({ id: checkout.id }, { razorpayPaymentId: dto.razorpay_payment_id });
+    const registered = await this.checkoutRepo.update({ id: checkout.id, status: 'CREATED' }, { status: 'AUTHENTICATED' });
+    if (registered.affected) checkout.status = 'AUTHENTICATED';
     await this.onAuthenticated(checkout);
     await this.syncFromGateway(checkout).catch((e) => this.logger.warn(`Checkout ${checkout.id} sync failed: ${(e as Error).message}`));
     return this.statusOf(organizationId, checkout.id);
@@ -526,6 +535,12 @@ export class CheckoutService implements OnModuleInit, CheckoutHooks {
   async hasPendingReplacement(organizationId: string): Promise<boolean> {
     const n = await this.checkoutRepo.count({ where: { organizationId, status: 'AUTHENTICATED' as const } });
     return n > 0;
+  }
+
+  async checkoutState(razorpaySubscriptionId: string): Promise<'START_DUE' | 'OTHER' | null> {
+    const c = await this.checkoutRepo.findOne({ where: { razorpaySubscriptionId } });
+    if (!c) return null;
+    return c.status === 'AUTHENTICATED' && c.startAt && new Date(c.startAt).getTime() <= Date.now() ? 'START_DUE' : 'OTHER';
   }
 
   async describePending(organizationId: string) {

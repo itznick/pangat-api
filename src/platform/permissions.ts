@@ -66,3 +66,7 @@ export function resolvePlatformPermissions(role: string | null | undefined, expl
   // Anything else must be a known role. An unknown or misspelt role gets NOTHING (fail closed), never full access.
   return PLATFORM_ROLES[role]?.permissions ?? [];
 }
+
+/** Who on the platform team may receive outlet records outside /admin (where every route already declares its own permission). */
+export const canListOutlets = (permissions: string[] | null | undefined): boolean =>
+  ['restaurants.view', 'merchant.view', 'merchant.operate'].some((p) => permissions?.includes(p));

@@ -13,7 +13,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, Repository } from 'typeorm';
+import { DataSource, EntityManager, IsNull, Not, Repository } from 'typeorm';
 import { createHash } from 'node:crypto';
 import { InsufficientStockException } from './insufficient-stock.exception.js';
 import { Ingredient } from './entities/ingredient.entity.js';
@@ -38,6 +38,13 @@ export function weightedAverageCost(onHandQty: number, onHandCost: number, recei
   if (!(receivedQty > 0)) return onHandCost;
   return Math.round(((onHandQty * onHandCost + receivedQty * receivedCost) / (onHandQty + receivedQty)) * 100) / 100;
 }
+
+/** The ledger keeps 255 characters of text: a long dish list or note is shortened, it must never make the stock change (or the order) fail. */
+const ledgerText = (text: string): string => (text.length > 255 ? `${text.slice(0, 254)}…` : text);
+
+/** A client's idempotency key, scoped so that the same key used by another outlet or for another item is never "replayed" here (T-062). */
+const scopedKey = (prefix: string, key: string, ...scope: string[]): string =>
+  `${prefix}-${createHash('sha256').update([...scope, key.trim()].join('|')).digest('hex').slice(0, 48)}`;
 
 /** Duck-typed so test doubles of the manager count too. */
 function isEntityManager(v: unknown): v is EntityManager {
@@ -170,18 +177,17 @@ export class InventoryService {
           return Number(ing.currentStock) + 1e-9 >= need;
         });
         if (!canMake && item.isAvailable) {
-          item.isAvailable = false;
-          item.autoDisabled = true;
-          await this.menuItemRepo.save(item);
+          // Only these two columns, and only if nobody changed the dish meanwhile: saving the whole row would undo a manager's edit
+          const hidden = await this.menuItemRepo.update({ id: item.id, isAvailable: true }, { isAvailable: false, autoDisabled: true });
+          if (!hidden.affected) continue;
           this.eventsGateway?.emitMenuAvailability(slug, { id: item.id, name: item.name, isAvailable: false, auto: true });
           await this.auditService.record({
             restaurantId, entityType: 'MENU_ITEM', entityId: item.id, action: 'AUTO_SOLD_OUT',
             reason: 'An ingredient ran below the recipe quantity', metadata: { name: item.name },
           }).catch(() => undefined);
         } else if (canMake && !item.isAvailable && item.autoDisabled) {
-          item.isAvailable = true;
-          item.autoDisabled = false;
-          await this.menuItemRepo.save(item);
+          const shown = await this.menuItemRepo.update({ id: item.id, isAvailable: false, autoDisabled: true }, { isAvailable: true, autoDisabled: false });
+          if (!shown.affected) continue;
           this.eventsGateway?.emitMenuAvailability(slug, { id: item.id, name: item.name, isAvailable: true, auto: true });
           await this.auditService.record({
             restaurantId, entityType: 'MENU_ITEM', entityId: item.id, action: 'AUTO_RESTOCKED',
@@ -206,12 +212,7 @@ export class InventoryService {
     }
 
     const cleanName = dto.name.trim();
-    const existing = await this.ingredientRepo.findOne({
-      where: { restaurantId, name: cleanName },
-    });
-    if (existing && existing.isActive) {
-      throw new ConflictException(`Ingredient '${cleanName}' already exists in this outlet`);
-    }
+    const openingKey = idempotencyKey?.trim() ? scopedKey('open', idempotencyKey, restaurantId) : null;
 
     const openingStock = Number(dto.openingStock ?? 0);
     const minStock = Number(dto.minimumStock ?? 0);
@@ -222,6 +223,20 @@ export class InventoryService {
     await queryRunner.startTransaction();
 
     try {
+      // One new ingredient at a time per outlet, so a double tap cannot create the same one twice
+      await queryRunner.manager.createQueryBuilder(Restaurant, 'r').setLock('pessimistic_write').where('r.id = :id', { id: restaurantId }).getOne();
+      if (openingKey) {
+        const done = await queryRunner.manager.findOne(StockMovement, { where: { idempotencyKey: openingKey }, relations: { ingredient: true } });
+        if (done) {
+          await queryRunner.commitTransaction();
+          return done.ingredient;
+        }
+      }
+      const existing = await queryRunner.manager.findOne(Ingredient, { where: { restaurantId, name: cleanName, isActive: true } });
+      if (existing) {
+        throw new ConflictException(`Ingredient '${cleanName}' already exists in this outlet`);
+      }
+
       const ingredient = queryRunner.manager.create(Ingredient, {
         restaurantId,
         name: cleanName,
@@ -236,7 +251,7 @@ export class InventoryService {
       const savedIngredient = await queryRunner.manager.save(Ingredient, ingredient);
 
       if (openingStock > 0) {
-        const movementKey = idempotencyKey || `open-${savedIngredient.id}-${Date.now()}`;
+        const movementKey = openingKey || `open-${savedIngredient.id}-${Date.now()}`;
         const movement = queryRunner.manager.create(StockMovement, {
           restaurantId,
           ingredientId: savedIngredient.id,
@@ -318,26 +333,55 @@ export class InventoryService {
     dto: UpdateIngredientDto,
     actor?: any,
   ): Promise<Ingredient> {
-    const ingredient = await this.findIngredientById(id, restaurantId);
+    await this.findIngredientById(id, restaurantId);
 
-    if (dto.name && dto.name.trim() !== ingredient.name) {
-      const cleanName = dto.name.trim();
-      const duplicate = await this.ingredientRepo.findOne({
-        where: { restaurantId, name: cleanName },
-      });
-      if (duplicate && duplicate.id !== id && duplicate.isActive) {
-        throw new ConflictException(`Another ingredient named '${cleanName}' already exists`);
+    // On the locked row: an order or a delivery moving this ingredient's stock at the same moment must not be overwritten
+    const saved = await this.dataSource.transaction(async (em) => {
+      const ingredient = await em
+        .createQueryBuilder(Ingredient, 'i')
+        .setLock('pessimistic_write')
+        .where('i.id = :id AND i.restaurant_id = :restaurantId', { id, restaurantId })
+        .getOne();
+      if (!ingredient) throw new NotFoundException(`Ingredient with ID '${id}' not found`);
+
+      const cleanName = dto.name?.trim() || ingredient.name;
+      const restoring = dto.isActive === true && !ingredient.isActive;
+      if (cleanName !== ingredient.name || restoring) {
+        const duplicate = await em.findOne(Ingredient, { where: { restaurantId, name: cleanName, isActive: true, id: Not(id) } });
+        if (duplicate) throw new ConflictException(`Another ingredient named '${cleanName}' already exists`);
+        ingredient.name = cleanName;
       }
-      ingredient.name = cleanName;
-    }
 
-    if (dto.sku !== undefined) ingredient.sku = dto.sku ? dto.sku.trim() : null;
-    if (dto.unit !== undefined) ingredient.unit = dto.unit;
-    if (dto.minimumStock !== undefined) ingredient.minimumStock = Number(dto.minimumStock);
-    if (dto.costPerUnit !== undefined) ingredient.costPerUnit = Number(dto.costPerUnit);
-    if (dto.isActive !== undefined) ingredient.isActive = dto.isActive;
+      const unitChanges = dto.unit !== undefined && dto.unit !== ingredient.unit;
+      const archiving = dto.isActive === false && ingredient.isActive;
+      if (unitChanges || archiving) {
+        const lines = await em.find(RecipeIngredient, {
+          where: { ingredientId: id, recipe: { isActive: true, menuItem: { deletedAt: IsNull() } } },
+          relations: { recipe: { menuItem: true } },
+        });
+        const dishes = [...new Set(lines.map((l) => l.recipe.menuItem.name))];
+        const dishList = `${dishes.slice(0, 3).join(', ')}${dishes.length > 3 ? ` and ${dishes.length - 3} more` : ''}`;
+        // Orders for those dishes would go on needing (and running out of) an ingredient nobody can see any more
+        if (archiving && dishes.length > 0) {
+          throw new ConflictException(`'${ingredient.name}' is still used in the recipe of ${dishList}. Change or remove the recipe first, then archive it.`);
+        }
+        if (unitChanges && (Number(ingredient.currentStock) !== 0 || dishes.length > 0)) {
+          throw new BadRequestException(
+            dishes.length > 0
+              ? `The unit of '${ingredient.name}' cannot change while the recipe of ${dishList} uses it.`
+              : `The unit of '${ingredient.name}' cannot change while it has stock, because ${ingredient.currentStock} ${ingredient.unit} would become ${ingredient.currentStock} ${dto.unit}. Adjust the stock to zero first, or add a new ingredient.`,
+          );
+        }
+        if (unitChanges) ingredient.unit = dto.unit!;
+      }
 
-    const saved = await this.ingredientRepo.save(ingredient);
+      if (dto.sku !== undefined) ingredient.sku = dto.sku ? dto.sku.trim() : null;
+      if (dto.minimumStock !== undefined) ingredient.minimumStock = Number(dto.minimumStock);
+      if (dto.costPerUnit !== undefined) ingredient.costPerUnit = Number(dto.costPerUnit);
+      if (dto.isActive !== undefined) ingredient.isActive = dto.isActive;
+
+      return em.save(Ingredient, ingredient);
+    });
 
     await this.auditService.record({
       restaurantId,
@@ -375,7 +419,7 @@ export class InventoryService {
 
     // The client's key is scoped to this outlet and ingredient, so the same key used elsewhere is never "replayed" here (T-062)
     const cleanKey = idempotencyKey && idempotencyKey.trim()
-      ? `adj-${createHash('sha256').update(`${restaurantId}|${id}|${idempotencyKey.trim()}`).digest('hex').slice(0, 48)}`
+      ? scopedKey('adj', idempotencyKey, restaurantId, id)
       : `adj-${id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
     // Check idempotency first
@@ -406,6 +450,13 @@ export class InventoryService {
         throw new NotFoundException(`Ingredient '${id}' not found in outlet '${restaurantId}'`);
       }
 
+      // Looked up again under the lock: the same request sent twice at once waits here and then finds the first one's movement
+      const raced = await queryRunner.manager.findOne(StockMovement, { where: { idempotencyKey: cleanKey } });
+      if (raced) {
+        await queryRunner.commitTransaction();
+        return { ingredient, movement: raced };
+      }
+
       const delta = Number(dto.quantityDelta);
       const current = Number(ingredient.currentStock);
       const balanceAfter = Math.round((current + delta) * 1000) / 1000;
@@ -425,7 +476,7 @@ export class InventoryService {
         type,
         quantity: delta,
         balanceAfter,
-        reason: dto.reason.trim(),
+        reason: ledgerText(dto.reason.trim()),
         actorStaffId: actor?.id || null,
         idempotencyKey: cleanKey,
       });
@@ -467,7 +518,7 @@ export class InventoryService {
       throw new BadRequestException('At least one item must be included in stock receipt');
     }
 
-    const cleanBatchKey = (idempotencyKey || `rec-${restaurantId}-${Date.now()}`).trim();
+    const batchKey = idempotencyKey?.trim() || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
     // Verify outlet exists
     const restaurant = await this.restaurantRepo.findOne({ where: { id: restaurantId } });
@@ -487,16 +538,7 @@ export class InventoryService {
 
       let itemIndex = 0;
       for (const item of sortedItemDtos) {
-        const itemKey = `${cleanBatchKey}-item-${itemIndex++}`;
-
-        // Check idempotency per line
-        const existing = await queryRunner.manager.findOne(StockMovement, {
-          where: { idempotencyKey: itemKey },
-        });
-        if (existing) {
-          receivedMovements.push(existing);
-          continue;
-        }
+        const itemKey = scopedKey('rec', batchKey, restaurantId, item.ingredientId, String(itemIndex++));
 
         const ingredient = await queryRunner.manager
           .createQueryBuilder(Ingredient, 'i')
@@ -511,6 +553,15 @@ export class InventoryService {
           throw new BadRequestException(
             `Ingredient '${item.ingredientId}' not found in outlet '${restaurantId}'`,
           );
+        }
+
+        // Idempotency per line, checked under the lock so the same delivery sent twice at once is still counted once
+        const existing = await queryRunner.manager.findOne(StockMovement, {
+          where: { idempotencyKey: itemKey },
+        });
+        if (existing) {
+          receivedMovements.push(existing);
+          continue;
         }
 
         const qty = Number(item.quantity);
@@ -541,7 +592,7 @@ export class InventoryService {
           type: StockMovementType.RECEIVED,
           quantity: qty,
           balanceAfter: newBalance,
-          reason,
+          reason: ledgerText(reason),
           actorStaffId: actor?.id || null,
           idempotencyKey: itemKey,
         });
@@ -584,7 +635,9 @@ export class InventoryService {
     const qb = this.stockMovementRepo
       .createQueryBuilder('m')
       .leftJoinAndSelect('m.ingredient', 'ingredient')
-      .leftJoinAndSelect('m.actor', 'actor')
+      // Never the whole staff row: it carries the password, PIN and two-step sign-in secrets
+      .leftJoin('m.actor', 'actor')
+      .addSelect(['actor.id', 'actor.name', 'actor.role'])
       .where('m.restaurant_id = :restaurantId', { restaurantId });
 
     if (query.ingredientId) {
@@ -723,7 +776,13 @@ export class InventoryService {
       }
 
       // Validates compatible unit pairing (e.g. GRAM <-> KG, ML <-> LITRE) or throws BadRequestException
-      this.getUnitConversionFactor(item.unit, ing.unit);
+      const factor = this.getUnitConversionFactor(item.unit, ing.unit);
+      // Stock is kept to a thousandth of its unit: a smaller portion would round to nothing and never be deducted
+      if (Math.round(Number(item.quantity) * factor * 1000) === 0) {
+        throw new BadRequestException(
+          `${item.quantity} ${item.unit} of '${ing.name}' is too small to deduct, because its stock is counted in ${ing.unit}. Add the ingredient in ${item.unit} instead.`,
+        );
+      }
     }
 
     const queryRunner = this.dataSource.createQueryRunner();
@@ -777,6 +836,8 @@ export class InventoryService {
         metadata: { menuItemId: dto.menuItemId, version, ingredientCount: recipeIngredients.length },
       });
 
+      // A new or changed recipe can make the dish impossible, or possible again, with the stock on hand
+      await this.syncDishAvailability(restaurantId);
       return this.findRecipeByMenuItem(restaurantId, dto.menuItemId);
     } catch (err) {
       await queryRunner.rollbackTransaction();
@@ -806,7 +867,12 @@ export class InventoryService {
       reason: `Recipe for '${recipe.menuItem?.name ?? menuItemId}' (v${recipe.version}) removed`,
       metadata: { menuItemId, version: recipe.version },
     });
-    await this.syncDishAvailability(restaurantId).catch(() => undefined);
+    // Without a recipe nothing would ever switch an automatically sold-out dish back on. One hidden by hand stays hidden.
+    const shown = await this.menuItemRepo.update({ id: menuItemId, restaurantId, isAvailable: false, autoDisabled: true }, { isAvailable: true, autoDisabled: false });
+    if (shown.affected) {
+      const slug = (await this.restaurantRepo.findOne({ where: { id: restaurantId } }))?.slug || '';
+      this.eventsGateway?.emitMenuAvailability(slug, { id: menuItemId, name: recipe.menuItem?.name ?? '', isAvailable: true, auto: true });
+    }
     return { removed: true, menuItemId };
   }
 
@@ -989,7 +1055,7 @@ export class InventoryService {
           type: StockMovementType.ORDER_CONSUMPTION,
           quantity: -req.requiredQty,
           balanceAfter,
-          reason: `Order ${orderId} preparation: ${itemSummary} (Recipe v${versionSummary})`,
+          reason: ledgerText(`Order ${orderId} preparation: ${itemSummary} (Recipe v${versionSummary})`),
           referenceOrderId: orderId,
           idempotencyKey: movementKey,
         });
@@ -1008,6 +1074,17 @@ export class InventoryService {
     } finally {
       if (queryRunner) await queryRunner.release();
     }
+  }
+
+  /** Per ingredient, what an order has taken from stock and not given back yet. */
+  private async stockHeldByOrder(txManager: EntityManager, restaurantId: string, orderId: string): Promise<Map<string, number>> {
+    const held = new Map<string, number>();
+    for (const type of [StockMovementType.ORDER_CONSUMPTION, StockMovementType.ORDER_CANCELLATION_REVERSAL]) {
+      const movs = await txManager.find(StockMovement, { where: { restaurantId, referenceOrderId: orderId, type } });
+      // consumption is stored negative
+      for (const m of movs) held.set(m.ingredientId, Math.round(((held.get(m.ingredientId) || 0) - Number(m.quantity)) * 1000) / 1000);
+    }
+    return held;
   }
 
   /**
@@ -1032,15 +1109,11 @@ export class InventoryService {
       // Restore what the order STILL holds, per ingredient: every consumption (creation and edits) minus everything already given
       // back (edit restores and earlier reversals). Restoring each consumption row on its own over-restored stock after an edit had
       // already returned part of it, and a net figure is idempotent by nature: once restored, the net is zero.
-      const held = new Map<string, number>();
-      for (const type of [StockMovementType.ORDER_CONSUMPTION, StockMovementType.ORDER_CANCELLATION_REVERSAL]) {
-        const movs = await txManager.find(StockMovement, { where: { restaurantId, referenceOrderId: orderId, type } });
-        for (const m of movs) held.set(m.ingredientId, (held.get(m.ingredientId) || 0) + Number(m.quantity));
-      }
-      const rows = [...held.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([ingredient_id, net]) => ({ ingredient_id, net }));
+      const held = await this.stockHeldByOrder(txManager, restaurantId, orderId);
+      const rows = [...held.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([ingredient_id, outstanding]) => ({ ingredient_id, outstanding }));
 
       for (const row of rows) {
-        const outstanding = Math.round(-Number(row.net) * 1000) / 1000; // consumption is stored negative
+        const { outstanding } = row;
         if (!(outstanding > 0)) continue;
 
         const lockedIng = await txManager
@@ -1060,7 +1133,7 @@ export class InventoryService {
           type: StockMovementType.ORDER_CANCELLATION_REVERSAL,
           quantity: outstanding,
           balanceAfter: newBalance,
-          reason: reason || `Stock restored from cancelled order ${orderId} (Prior to preparation)`,
+          reason: ledgerText(reason || `Stock restored from cancelled order ${orderId} (Prior to preparation)`),
           referenceOrderId: orderId,
           actorStaffId: actor?.id || null,
           idempotencyKey: `ord-rev-${orderId}-${row.ingredient_id}`,
@@ -1192,6 +1265,7 @@ export class InventoryService {
 
     try {
       const editTimestamp = Date.now();
+      const held = await this.stockHeldByOrder(txManager, restaurantId, orderId);
 
       for (const ingredientId of sortedIngredientIds) {
         const deltaInfo = ingredientDeltas.get(ingredientId)!;
@@ -1231,7 +1305,7 @@ export class InventoryService {
             type: StockMovementType.ORDER_CONSUMPTION,
             quantity: -deltaInfo.deltaQty,
             balanceAfter,
-            reason: `Order ${orderId} edited (+${deltaInfo.deltaQty} ${lockedIng.unit}): ${Array.from(deltaInfo.itemNames).join(', ')}`,
+            reason: ledgerText(`Order ${orderId} edited (+${deltaInfo.deltaQty} ${lockedIng.unit}): ${Array.from(deltaInfo.itemNames).join(', ')}`),
             referenceOrderId: orderId,
             actorStaffId: actor?.id || null,
             idempotencyKey: `ord-edit-deduct-${orderId}-${ingredientId}-${editTimestamp}`,
@@ -1239,7 +1313,9 @@ export class InventoryService {
           await txManager.save(StockMovement, movement);
         } else {
           // Return unneeded stock (deltaQty < 0)
-          const returnQty = Math.abs(deltaInfo.deltaQty);
+          // Never more than the order took: the dish may have had no recipe, or a smaller one, when it was ordered
+          const returnQty = Math.min(Math.abs(deltaInfo.deltaQty), held.get(ingredientId) ?? 0);
+          if (!(returnQty > 0)) continue;
           const balanceAfter = Math.round((currentStock + returnQty) * 1000) / 1000;
           lockedIng.currentStock = balanceAfter;
           await txManager.save(Ingredient, lockedIng);
@@ -1250,7 +1326,7 @@ export class InventoryService {
             type: StockMovementType.ORDER_CANCELLATION_REVERSAL,
             quantity: returnQty,
             balanceAfter,
-            reason: `Order ${orderId} edited (-${returnQty} ${lockedIng.unit} returned): ${Array.from(deltaInfo.itemNames).join(', ')}`,
+            reason: ledgerText(`Order ${orderId} edited (-${returnQty} ${lockedIng.unit} returned): ${Array.from(deltaInfo.itemNames).join(', ')}`),
             referenceOrderId: orderId,
             actorStaffId: actor?.id || null,
             idempotencyKey: `ord-edit-restore-${orderId}-${ingredientId}-${editTimestamp}`,

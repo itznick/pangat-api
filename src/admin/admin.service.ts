@@ -22,6 +22,7 @@ import { assertInitialTablesFit, resolveInitialTables } from '../subscriptions/c
 import { EventsGateway } from '../events/events.gateway.js';
 import { BCRYPT_COST } from '../common/security/passwords.js';
 import { PasswordLinkService } from '../common/services/password-link.service.js';
+import { isUuidShaped, UUID_SLUG_MESSAGE } from '../common/security/outlet-slug.js';
 
 @Injectable()
 export class AdminService {
@@ -139,7 +140,10 @@ export class AdminService {
         .trim()
         .toLowerCase()
         .replace(/[^a-z0-9-]/g, '-')
-        .replace(/-+/g, '-');
+        .replace(/-+/g, '-')
+        .replace(/^-|-$/g, ''); // "Foo Bar!" must not become "foo-bar-", which the rest of the API refuses as an outlet link
+      if (!sanitizedSlug) throw new BadRequestException('Enter an outlet link using letters or numbers');
+      if (isUuidShaped(sanitizedSlug)) throw new BadRequestException(UUID_SLUG_MESSAGE);
 
       const existingSlug = await queryRunner.manager.findOne(Restaurant, {
         where: { slug: sanitizedSlug },

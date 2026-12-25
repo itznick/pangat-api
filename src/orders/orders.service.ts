@@ -12,6 +12,7 @@ import {
   HttpStatus,
   Optional,
 } from '@nestjs/common';
+import { checkGeofence } from '../restaurants/geofence.js';
 import { getOrderingStatus, resolveOperations, upiOffered } from '../restaurants/operations.js';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, EntityManager } from 'typeorm';
@@ -147,6 +148,9 @@ export class OrdersService {
       (!staffUser.restaurantId && staffUser.organizationId && staffUser.organizationId === restaurant.organizationId)
     ));
     if (!outletStaff) {
+      // Is the guest at the restaurant? Before the flood limits, so refused attempts from elsewhere never use up the outlet's allowance
+      const here = checkGeofence(resolveOperations(restaurant.operations).geofence, dto.orderType || OrderType.DINE_IN, dto.location);
+      if (!here.ok) throw new ForbiddenException({ message: here.message, code: here.code });
       if (!outletOrderLimiter.allow(restaurant.id)) throw tooBusy();
       if (dto.tableNumber && !tableOrderLimiter.allow(`${restaurant.id}:${String(dto.tableNumber).trim().toUpperCase()}`)) throw tooBusy();
     }

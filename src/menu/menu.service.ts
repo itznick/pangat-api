@@ -1,6 +1,7 @@
 import { EventsGateway } from '../events/events.gateway.js';
 import { AuditService } from '../audit/audit.service.js';
 import { Optional, Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
+import { publicGeofence } from '../restaurants/geofence.js';
 import { getOrderingStatus, resolveOperations, upiOffered } from '../restaurants/operations.js';
 import { onlineOffered } from '../payments/online-offered.js';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -98,6 +99,7 @@ export class MenuService {
             payments: { ...o.payments, upi: upiOffered(restaurant), online: onlineOn },
             avgPrepMinutes: o.avgPrepMinutes,
             delivery: o.delivery,
+            geofence: publicGeofence(o.geofence),
           };
         })(),
         ordering: await this.orderingFor(restaurant),

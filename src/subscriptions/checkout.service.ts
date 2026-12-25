@@ -52,13 +52,19 @@ export interface PriceBreakdown {
   isIntraState: boolean;
 }
 
+/**
+ * What our checkouts know about a gateway subscription. null: we neither made nor replaced it. START_DUE: registered, and its first
+ * payment is due. REPLACED: another checkout took its place, so it must not charge any more.
+ */
+export type CheckoutState = 'START_DUE' | 'REPLACED' | 'OTHER' | null;
+
 /** The hooks SubscriptionsService calls while it processes a gateway event. Kept as an interface so the two services need no circular import at runtime. */
 export interface CheckoutHooks {
   onGatewayEvent(event: string, razorpaySubscriptionId: string, ctx: { subEntity?: any; paymentEntity?: any; eventId: string }): Promise<void>;
   afterCharge(sub: OrganizationSubscription & { plan: SubscriptionPlan }): Promise<void>;
   hasPendingReplacement(organizationId: string): Promise<boolean>;
-  /** null = this gateway subscription was not made by one of our checkouts; START_DUE = registered, and its first payment is due */
-  checkoutState(razorpaySubscriptionId: string): Promise<'START_DUE' | 'OTHER' | null>;
+  checkoutState(razorpaySubscriptionId: string): Promise<CheckoutState>;
+  onIgnoredEvent(event: string, razorpaySubscriptionId: string, ctx: { organizationId: string; paymentEntity?: any; eventId: string }): Promise<void>;
   gatewayReady(): boolean;
   cancelAtGateway(razorpaySubscriptionId: string, atCycleEnd: boolean): Promise<void>;
   describePending(organizationId: string): Promise<Record<string, unknown> | null>;
@@ -322,7 +328,7 @@ export class CheckoutService implements OnModuleInit, CheckoutHooks {
       [organizationId, keepId],
     );
     for (const r of rowsOf(stale)) {
-      if (r?.razorpay_subscription_id) await this.cancelAtGateway(r.razorpay_subscription_id, false).catch(() => undefined);
+      if (r?.razorpay_subscription_id) await this.stopReplaced(organizationId, r.razorpay_subscription_id, false);
     }
   }
 
@@ -421,7 +427,7 @@ export class CheckoutService implements OnModuleInit, CheckoutHooks {
   /** The customer's mandate is registered. For a plan change that starts later, stop the old subscription renewing so nobody is charged twice. */
   private async onAuthenticated(c: SubscriptionCheckout) {
     if (c.startAt && c.replacesRazorpaySubscriptionId && c.status === 'AUTHENTICATED') {
-      await this.cancelAtGateway(c.replacesRazorpaySubscriptionId, true).catch(() => undefined);
+      await this.stopReplaced(c.organizationId, c.replacesRazorpaySubscriptionId, true);
       // the owner has chosen to continue: a "renewal off" flag from before no longer applies
       await this.subRepo.update({ organizationId: c.organizationId, razorpaySubscriptionId: c.replacesRazorpaySubscriptionId }, { cancelAtPeriodEnd: false });
       invalidateOrgAccess(c.organizationId);
@@ -430,16 +436,17 @@ export class CheckoutService implements OnModuleInit, CheckoutHooks {
 
   /** The first payment for this checkout was captured: put the organisation on the plan. Exactly one caller wins. */
   private async activate(c: SubscriptionCheckout, ctx: { subEntity?: any; paymentEntity?: any; eventId: string }) {
+    if (c.status === 'ACTIVATED') return; // a renewal: it may rightly cost more than the first payment did (a coupon that has ended)
     // Money arrived for an attempt that was abandoned or replaced: never guess. A person must refund it or apply it.
     if (c.status === 'SUPERSEDED' || c.status === 'FAILED') {
-      await this.audit(c.organizationId, 'CHECKOUT_PAYMENT_UNMATCHED', 'RAZORPAY', `A payment arrived for a ${c.status.toLowerCase()} checkout; nothing was applied`, undefined, { checkoutId: c.id, paymentId: ctx.paymentEntity?.id ?? null });
+      await this.audit(c.organizationId, 'CHECKOUT_PAYMENT_UNMATCHED', 'RAZORPAY', `A payment arrived for a ${c.status.toLowerCase()} checkout; nothing was applied`, ctx.eventId, { checkoutId: c.id, paymentId: ctx.paymentEntity?.id ?? null });
       await this.platformEvents?.emit('PAYMENT_FAILED', 'CRITICAL', 'A subscription payment arrived for an abandoned checkout', `Organisation ${c.organizationId}, payment ${ctx.paymentEntity?.id ?? 'unknown'}, subscription ${c.razorpaySubscriptionId}. Nothing was applied: refund it in Razorpay or grant the plan by hand.`, { organizationId: c.organizationId }).catch(() => undefined);
       return;
     }
     // The gateway must have charged exactly what this checkout promised (same rule the browser path applies)
     const charged = Number(ctx.paymentEntity?.amount);
     if (Number.isFinite(charged) && charged > 0 && charged !== Number(c.totalPaise)) {
-      await this.audit(c.organizationId, 'CHECKOUT_AMOUNT_MISMATCH', 'RAZORPAY', `Gateway charged ${charged} paise but the checkout expected ${c.totalPaise}; nothing was applied`, undefined, { checkoutId: c.id, paymentId: ctx.paymentEntity?.id ?? null });
+      await this.audit(c.organizationId, 'CHECKOUT_AMOUNT_MISMATCH', 'RAZORPAY', `Gateway charged ${charged} paise but the checkout expected ${c.totalPaise}; nothing was applied`, ctx.eventId, { checkoutId: c.id, paymentId: ctx.paymentEntity?.id ?? null });
       await this.platformEvents?.emit('PAYMENT_FAILED', 'CRITICAL', 'Subscription payment amount differs from the checkout', `Checkout ${c.id}: expected ${c.totalPaise} paise, Razorpay charged ${charged}. Nothing was applied.`, { organizationId: c.organizationId }).catch(() => undefined);
       return;
     }
@@ -489,7 +496,10 @@ export class CheckoutService implements OnModuleInit, CheckoutHooks {
 
       // an immediate switch ends the old subscription now; a scheduled one was already set to end with its period
       const old = c.replacesRazorpaySubscriptionId || (previousGatewayId && previousGatewayId !== c.razorpaySubscriptionId ? previousGatewayId : null);
-      if (old && old !== c.razorpaySubscriptionId) await this.cancelAtGateway(old, false).catch(() => undefined);
+      if (old && old !== c.razorpaySubscriptionId) {
+        if (!c.replacesRazorpaySubscriptionId) await this.checkoutRepo.update({ id: c.id }, { replacesRazorpaySubscriptionId: old });
+        await this.stopReplaced(c.organizationId, old, false);
+      }
 
       invalidateOrgAccess(c.organizationId);
       notifyEntitlementChange(c.organizationId);
@@ -537,8 +547,10 @@ export class CheckoutService implements OnModuleInit, CheckoutHooks {
     return n > 0;
   }
 
-  async checkoutState(razorpaySubscriptionId: string): Promise<'START_DUE' | 'OTHER' | null> {
+  async checkoutState(razorpaySubscriptionId: string): Promise<CheckoutState> {
     const c = await this.checkoutRepo.findOne({ where: { razorpaySubscriptionId } });
+    if (c?.status === 'SUPERSEDED') return 'REPLACED';
+    if (await this.checkoutRepo.exists({ where: { replacesRazorpaySubscriptionId: razorpaySubscriptionId, status: 'ACTIVATED' as const } })) return 'REPLACED';
     if (!c) return null;
     return c.status === 'AUTHENTICATED' && c.startAt && new Date(c.startAt).getTime() <= Date.now() ? 'START_DUE' : 'OTHER';
   }
@@ -550,10 +562,78 @@ export class CheckoutService implements OnModuleInit, CheckoutHooks {
     return { checkoutId: c.id, planCode: plan?.code ?? null, planName: plan?.name ?? null, startAt: c.startAt, totalPaise: Number(c.totalPaise), couponCode: c.couponCode };
   }
 
+  // ── Subscriptions that were replaced ─────────────────────────────────────
+
+  /**
+   * An event for a gateway subscription the organisation is not on. The plan does not move, but captured money is reported once per
+   * payment (a person refunds it: nothing is refunded by itself), and a replaced subscription that still charges is cancelled again.
+   */
+  async onIgnoredEvent(event: string, razorpaySubscriptionId: string, ctx: { organizationId: string; paymentEntity?: any; eventId: string }) {
+    const paymentId = ctx.paymentEntity?.id;
+    if (!paymentId || (event !== 'subscription.charged' && event !== 'payment.captured')) {
+      await this.retryFailedCancels(razorpaySubscriptionId);
+      return;
+    }
+    const replaced = (await this.checkoutState(razorpaySubscriptionId)) === 'REPLACED';
+    const stopped = replaced && (await this.stopReplaced(ctx.organizationId, razorpaySubscriptionId, false));
+    const reported = await this.dataSource.query(
+      `SELECT 1 FROM subscription_audit_logs WHERE idempotency_key = $1 OR (action = 'REPLACED_SUBSCRIPTION_CHARGED' AND organization_id = $2 AND metadata->>'paymentId' = $3) LIMIT 1`,
+      [ctx.eventId, ctx.organizationId, paymentId],
+    );
+    if (reported.length) return; // activate() already reported it, or it is the same payment under another event
+    await this.audit(ctx.organizationId, 'REPLACED_SUBSCRIPTION_CHARGED', 'RAZORPAY', 'A payment arrived for a subscription this restaurant is no longer on; nothing was applied', ctx.eventId, { rzpSubId: razorpaySubscriptionId, paymentId, amountPaise: ctx.paymentEntity?.amount ?? null });
+    await this.platformEvents?.emit('PAYMENT_FAILED', 'CRITICAL', 'A replaced subscription charged a restaurant again', `Organisation ${ctx.organizationId}, payment ${paymentId}, subscription ${razorpaySubscriptionId}. The plan was not changed: refund it in Razorpay. ${stopped ? 'The old subscription has now been cancelled.' : 'The old subscription may still be running: cancel it in the Razorpay dashboard.'}`, { organizationId: ctx.organizationId }).catch(() => undefined);
+  }
+
+  /**
+   * End a subscription that another one replaced. A failure never undoes the plan the customer has just paid for: it is recorded
+   * (cancelAtGateway raises the alert, the first time only) and tried again by retryFailedCancels. True when it is stopped.
+   */
+  private async stopReplaced(organizationId: string, razorpaySubscriptionId: string, atCycleEnd: boolean): Promise<boolean> {
+    const known = await this.failedCancels(razorpaySubscriptionId);
+    try {
+      await this.cancelAtGateway(razorpaySubscriptionId, atCycleEnd, { organizationId, alreadyAlerted: known.length > 0 });
+      if (known.length) await this.audit(organizationId, 'GATEWAY_CANCEL_DONE', 'SYSTEM', 'The replaced subscription was cancelled at another attempt', undefined, { rzpSubId: razorpaySubscriptionId });
+      return true;
+    } catch (e) {
+      if (!known.some((k) => k.at_cycle_end === atCycleEnd)) {
+        await this.audit(organizationId, 'GATEWAY_CANCEL_FAILED', 'SYSTEM', `Razorpay did not cancel the replaced subscription: ${(e as Error).message}`, undefined, { rzpSubId: razorpaySubscriptionId, atCycleEnd }).catch(() => undefined);
+      }
+      return false;
+    }
+  }
+
+  /** Cancels that Razorpay refused and that have not worked since (the latest one per subscription). */
+  private async failedCancels(razorpaySubscriptionId?: string): Promise<{ organization_id: string; rzp_sub_id: string; at_cycle_end: boolean }[]> {
+    return this.dataSource.query(
+      `SELECT DISTINCT ON (f.metadata->>'rzpSubId') f.organization_id, f.metadata->>'rzpSubId' AS rzp_sub_id, (f.metadata->>'atCycleEnd')::boolean AS at_cycle_end
+         FROM subscription_audit_logs f
+        WHERE f.action = 'GATEWAY_CANCEL_FAILED' AND ($1::text IS NULL OR f.metadata->>'rzpSubId' = $1)
+          AND NOT EXISTS (SELECT 1 FROM subscription_audit_logs d WHERE d.action = 'GATEWAY_CANCEL_DONE' AND d.organization_id = f.organization_id
+                             AND d.metadata->>'rzpSubId' = f.metadata->>'rzpSubId' AND d.created_at >= f.created_at)
+        ORDER BY f.metadata->>'rzpSubId', f.created_at DESC`,
+      [razorpaySubscriptionId ?? null],
+    );
+  }
+
+  /** Run by the hourly subscription sweep, and when an event shows that a replaced subscription is still alive. */
+  async retryFailedCancels(razorpaySubscriptionId?: string): Promise<number> {
+    if (!this.rzp.isConfigured()) return 0;
+    let stopped = 0;
+    for (const f of await this.failedCancels(razorpaySubscriptionId)) {
+      const inUse = await this.subRepo.exists({ where: { razorpaySubscriptionId: f.rzp_sub_id } });
+      // Still the plan in force: only its renewal may be stopped, and only while the change that replaces it still stands
+      const waiting = await this.checkoutRepo.exists({ where: { replacesRazorpaySubscriptionId: f.rzp_sub_id, status: 'AUTHENTICATED' as const } });
+      if (inUse && !(f.at_cycle_end && waiting)) continue;
+      if (await this.stopReplaced(f.organization_id, f.rzp_sub_id, inUse)) stopped++;
+    }
+    return stopped;
+  }
+
   // ── Helpers ──────────────────────────────────────────────────────────────
 
   /** Stop a gateway subscription. A failure is recorded loudly (a customer could be charged twice) and rethrown for callers that need it. */
-  async cancelAtGateway(razorpaySubscriptionId: string, atCycleEnd: boolean): Promise<void> {
+  async cancelAtGateway(razorpaySubscriptionId: string, atCycleEnd: boolean, ctx: { organizationId?: string; alreadyAlerted?: boolean } = {}): Promise<void> {
     if (!this.rzp.isConfigured()) return;
     try {
       await this.rzp.cancelSubscription(razorpaySubscriptionId, atCycleEnd);
@@ -561,7 +641,7 @@ export class CheckoutService implements OnModuleInit, CheckoutHooks {
       const msg = (e as Error).message || '';
       if (/already|not.*cancel|cancelled|completed|expired/i.test(msg)) return; // nothing left to cancel
       this.logger.error(`Could not cancel Razorpay subscription ${razorpaySubscriptionId}: ${msg}`);
-      await this.platformEvents?.emit('PAYMENT_FAILED', 'CRITICAL', 'A Razorpay subscription could not be cancelled', `Subscription ${razorpaySubscriptionId} must be cancelled by hand in the Razorpay dashboard or the customer may be charged twice. Reason: ${msg}`).catch(() => undefined);
+      if (!ctx.alreadyAlerted) await this.platformEvents?.emit('PAYMENT_FAILED', 'CRITICAL', 'A Razorpay subscription could not be cancelled', `Subscription ${razorpaySubscriptionId} must be cancelled by hand in the Razorpay dashboard or the customer may be charged twice. Reason: ${msg}`, { organizationId: ctx.organizationId }).catch(() => undefined);
       throw e;
     }
   }

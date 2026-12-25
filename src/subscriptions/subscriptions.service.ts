@@ -564,6 +564,7 @@ export class SubscriptionsService implements OnModuleInit {
       // ourselves) must not cancel, halt or extend the plan in force. A failed attempt is still recorded on the billing page.
       if (sub && rzpSubId && event !== 'payment.failed' && !(await this.mayActThroughNotes(sub, event, rzpSubId))) {
         this.logger.log(`Ignoring ${event} for ${rzpSubId}: organisation ${sub.organizationId} is not on that subscription`);
+        await this.checkoutHooks?.onIgnoredEvent(event, rzpSubId, { organizationId: sub.organizationId, paymentEntity, eventId });
         return { status: 'ignored_not_the_current_subscription', organizationId: sub.organizationId, rzpSubId };
       }
     }
@@ -814,14 +815,15 @@ export class SubscriptionsService implements OnModuleInit {
 
   /**
    * May an event for a gateway subscription that is NOT linked to the organisation still act on it?
-   *  - never when the organisation is linked to another one, or when it belongs to one of our checkouts (the checkout decides);
+   *  - never when it belongs to one of our checkouts (the checkout decides) or was replaced by one;
    *  - except a plan waiting to start whose first charge has just failed: that opens the grace period;
-   *  - yes for a subscription made by hand in the Razorpay dashboard with the organisation in its notes.
+   *  - for a subscription made by hand in the Razorpay dashboard with the organisation in its notes: captured money always counts,
+   *    anything else only when the organisation is not linked to another subscription.
    */
   private async mayActThroughNotes(sub: OrganizationSubscription, event: string, rzpSubId: string): Promise<boolean> {
     const checkout = await this.checkoutHooks?.checkoutState(rzpSubId);
     if (checkout) return event === 'subscription.pending' && checkout === 'START_DUE';
-    return !sub.razorpaySubscriptionId;
+    return !sub.razorpaySubscriptionId || event === 'subscription.charged' || event === 'payment.captured';
   }
 
   /** The tax split of `basePaise`, or, when a different amount was captured, of the amount that was captured. Always adds up to it. */

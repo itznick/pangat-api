@@ -28,6 +28,8 @@ export const db = new pg.Client({ connectionString: DB });
 // ── A fake Razorpay: just enough of plans, subscriptions and payments, recording every call it gets ──────────
 export const fake = {
   plans: new Map(), subs: new Map(), payments: new Map(), calls: [], n: 0, failNext: null,
+  /** Subscriptions Razorpay refuses to cancel for now */
+  refuseCancel: new Set(),
   reset() { this.calls.length = 0; },
   callsTo(method, re) { return this.calls.filter((c) => c.method === method && re.test(c.path)); },
 };
@@ -62,7 +64,11 @@ const fakeServer = http.createServer((req, res) => {
       const now = Math.floor(Date.now() / 1000);
       return send(200, { ...s, status: 'active', paid_count: 1, current_start: now, current_end: now + 30 * 86400 });
     }
-    if (req.method === 'POST' && (m = p.match(/^\/subscriptions\/([^/]+)\/cancel$/))) { if (fake.subs.get(m[1])) fake.subs.get(m[1]).status = 'cancelled'; return send(200, { id: m[1], status: 'cancelled' }); }
+    if (req.method === 'POST' && (m = p.match(/^\/subscriptions\/([^/]+)\/cancel$/))) {
+      if (fake.refuseCancel.has(m[1])) return send(500, { error: { description: 'We are facing some trouble completing your request at the moment' } });
+      if (fake.subs.get(m[1])) fake.subs.get(m[1]).status = 'cancelled';
+      return send(200, { id: m[1], status: 'cancelled' });
+    }
     if (req.method === 'PATCH' && (m = p.match(/^\/subscriptions\/([^/]+)$/))) { const s = fake.subs.get(m[1]); if (s) s.plan_id = json.plan_id; return send(200, { id: m[1], plan_id: json.plan_id }); }
     if (req.method === 'GET' && (m = p.match(/^\/payments\/(.+)$/))) {
       const pay = fake.payments.get(m[1]);

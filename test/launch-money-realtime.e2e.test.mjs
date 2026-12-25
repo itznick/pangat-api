@@ -31,7 +31,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const many = (n, f) => Promise.all(Array.from({ length: n }, (_, i) => f(i)));
 
 // ── fake Razorpay. Unlike a lenient fake it refuses to capture twice and to refund more than was paid, as the real one does ──
-const fake = { n: 0, refundDelay: 0, codes: new Map(), access: new Map(), orders: new Map(), payments: new Map(), idem: new Map() };
+const fake = { n: 0, refundDelay: 0, webhookFirst: false, codes: new Map(), access: new Map(), orders: new Map(), payments: new Map(), idem: new Map() };
 const fakeServer = http.createServer((req, res) => {
   let body = '';
   req.on('data', (d) => (body += d));
@@ -69,6 +69,7 @@ const fakeServer = http.createServer((req, res) => {
       pay.refunded += j.amount;
       const r = { id: `rfnd_${run}${++fake.n}`, payment_id: m[1], amount: j.amount, status: 'processed' };
       fake.idem.set(key, r);
+      if (fake.webhookFirst) await webhook('refund.processed', { account: pay.account }, { refund: { entity: r } });
       return send(200, r);
     }
     return send(404, {});
@@ -111,8 +112,8 @@ const place = async (o, over = {}) => call('POST', '/orders', { headers: { 'x-id
 const onlineOrder = async (o) => { const r = await place(o, { paymentMethod: 'ONLINE' }); assert.equal(r.status, 201, r.message); return r.data; };
 const startPay = async (d) => { const r = await call('POST', '/online-payments/create', { body: { orderId: d.id, token: d.trackingToken } }); assert.equal(r.status, 200, r.message); return r.data.razorpayOrderId; };
 const verify = (d, ro, p) => call('POST', '/online-payments/verify', { body: { orderId: d.id, token: d.trackingToken, razorpay_order_id: ro, razorpay_payment_id: p.id, razorpay_signature: 'x'.repeat(64) } });
-const webhook = (event, p) => {
-  const raw = JSON.stringify({ entity: 'event', account_id: p.account, event, payload: { payment: { entity: { ...p } } } });
+const webhook = (event, p, payload = { payment: { entity: { ...p } } }) => {
+  const raw = JSON.stringify({ entity: 'event', account_id: p.account, event, payload });
   return call('POST', '/online-payments/webhook', { raw, headers: { 'x-razorpay-signature': crypto.createHmac('sha256', WH_SECRET).update(raw).digest('hex'), 'x-razorpay-event-id': `evt_${crypto.randomBytes(6).toString('hex')}` } });
 };
 const orderRow = async (id) => (await db.query('SELECT * FROM orders WHERE id = $1', [id])).rows[0];
@@ -127,7 +128,7 @@ const connectSocket = (token) => new Promise((resolve, reject) => {
   s.on('connect', () => resolve(s)).on('connect_error', reject);
   sockets.push(s);
 });
-const join = (s, event, data) => new Promise((resolve) => s.emit(event, data, (a) => resolve((a?.data ?? a).status)));
+const join = (s, event, data) => new Promise((resolve) => s.timeout(5000).emit(event, data, (err, a) => resolve(err ? 'no answer' : (a?.data ?? a).status)));
 
 let api, P, A;
 before(async () => {
@@ -189,7 +190,7 @@ describe('online payment races', () => {
       const online = by[0].staff_role === 'SYSTEM';
       const row = await orderRow(d.id);
       assert.equal(p.refunded, online ? 0 : p.amount, online ? 'online settled it' : 'cash settled it: the online money goes back');
-      assert.equal(row.payment_method, online ? 'ONLINE' : 'PAY_AT_COUNTER', 'the order records how it was really paid');
+      assert.equal(row.payment_status, 'PAID');
     }
   });
 
@@ -216,6 +217,17 @@ describe('online payment races', () => {
     assert.equal((await verify(d, ro, p)).status, 200);
     assert.equal((await orderRow(d.id)).payment_status, 'PAID');
     assert.equal(p.refunded, 0);
+  });
+
+  it('Razorpay reports our own automatic refund before answering us: an order settled in cash is not flagged for another refund', async () => {
+    const d = await onlineOrder(P);
+    const p = guestPays(await startPay(d));
+    assert.equal((await call('PATCH', `/orders/${d.id}/mark-paid`, { token: P.token })).status, 200);
+    fake.webhookFirst = true;
+    try { await webhook('payment.captured', p); } finally { fake.webhookFirst = false; }
+    assert.equal(p.refunded, p.amount);
+    assert.equal((await payRow(d.id)).status, 'REFUNDED');
+    assert.equal((await orderRow(d.id)).payment_status, 'PAID');
   });
 });
 

@@ -154,7 +154,8 @@ export class PlatformEventsService {
     return { status: await this.deliverOne(row.id) };
   }
 
-  deliveries(status?: string, limit = 50) {
+  deliveries(status?: string, wanted = 50) {
+    const limit = Math.max(1, Math.trunc(wanted));
     return this.ds.query(
       `SELECT d.id, d.status, d.attempts, d.recipient, d.last_error, d.provider, d.sent_at, d.next_attempt_at, d.last_attempt_at, d.created_at,
               e.id AS event_id, e.type, e.severity, e.title
@@ -181,7 +182,8 @@ export class PlatformEventsService {
     return { emailConfigured, emailAlertsEnabled: alertsOn, recipients, failed: c.failed, pending: c.pending, sentLast7Days: c.sent_7d, ok: problems.length === 0, problems };
   }
 
-  list(limit = 30, onlyUnacknowledged = false) {
+  list(wanted = 30, onlyUnacknowledged = false) {
+    const limit = Math.max(1, Math.trunc(wanted));
     return this.ds.query(
       `SELECT e.*, o.name AS organization_name FROM platform_events e LEFT JOIN organizations o ON o.id = e.organization_id
        ${onlyUnacknowledged ? 'WHERE e.acknowledged_at IS NULL' : ''} ORDER BY e.created_at DESC LIMIT $1`,

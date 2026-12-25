@@ -1518,7 +1518,11 @@ export class OrdersService {
         throw new ConflictException('the order total changed after payment started; please pay the new total');
       }
       const previous = locked.paymentStatus;
-      if (online) locked.paymentMethod = PaymentMethod.ONLINE; // the order records HOW it was paid
+      // The order records how it was REALLY paid: a guest who chose online but handed cash to the cashier must count as cash in the reports
+      if (online) locked.paymentMethod = PaymentMethod.ONLINE;
+      else if (locked.paymentMethod === PaymentMethod.ONLINE) {
+        locked.paymentMethod = locked.orderType === OrderType.DELIVERY ? PaymentMethod.COD : PaymentMethod.PAY_AT_COUNTER;
+      }
       locked.paymentStatus = PaymentStatus.PAID;
       locked.settledAt = new Date();
       // The legal bill number is issued with the payment, in the same transaction (see billing/document-numbers.ts)

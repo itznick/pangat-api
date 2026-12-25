@@ -89,7 +89,7 @@ describe('bad input gets an answer, not "Internal server error"', () => {
     }
     assert.equal((await db.query('SELECT upi_vpa FROM restaurants WHERE id = $1', [o.outlet.id])).rows[0].upi_vpa, 'victim@okaxis') // was saved as the text "null"
     assert.equal((await call('PATCH', '/auth/me', { token: o.token, body: { name: null, phone: null } })).status, 200)
-    assert.equal((await call('GET', '/restaurants/not-an-id/staff', { token: o.token })).status, 400)
+    assert.equal((await call('GET', '/restaurants/not-an-id/staff', { token: o.token })).status, 404)
   })
 })
 

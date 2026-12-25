@@ -1,3 +1,4 @@
+import { dateParam } from '../common/date-param.js';
 import { Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { LATEST_SUB_SQL, effectiveStatusSql } from './subscriptions-admin.service.js';
@@ -18,8 +19,8 @@ export class FinanceService {
   constructor(private readonly ds: DataSource) {}
 
   private range(q: { from?: string; to?: string }) {
-    const to = q.to ? new Date(q.to) : new Date();
-    const from = q.from ? new Date(q.from) : new Date(to.getTime() - 30 * 86_400_000);
+    const to = dateParam(q.to, 'to') ?? new Date();
+    const from = dateParam(q.from, 'from') ?? new Date(to.getTime() - 30 * 86_400_000);
     return { from, to };
   }
 

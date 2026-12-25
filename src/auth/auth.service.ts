@@ -1036,10 +1036,12 @@ export class AuthService {
     staff.passwordChangedAt = new Date(); // signs out every existing session
     staff.failedLoginCount = 0;
     staff.lockedUntil = null;
-    // Invalidate token immediately to prevent reuse
     staff.resetTokenHash = null;
     staff.resetTokenExpiresAt = null;
     await this.staffRepo.manager.transaction(async (em) => {
+      // Use the link up first: of several requests arriving together with the same link, only one finds it still there
+      const claimed = await em.getRepository(Staff).update({ id: staff.id, resetTokenHash: tokenHash }, { resetTokenHash: null, resetTokenExpiresAt: null });
+      if (!claimed.affected) throw new BadRequestException('Invalid or expired password reset token');
       await em.getRepository(Staff).save(staff);
       await this.auditAccount(staff, 'PASSWORD_RESET_COMPLETED', 'Chose a new password using a reset link; every session was signed out', null, em);
     });

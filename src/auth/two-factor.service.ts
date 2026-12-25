@@ -118,8 +118,15 @@ export class TwoFactorService {
       const hashes = Array.isArray(staff.totpRecoveryHashes) ? [...staff.totpRecoveryHashes] : [];
       for (let i = 0; i < hashes.length; i++) {
         if (await bcrypt.compare(n, hashes[i])) {
-          hashes.splice(i, 1); // single use
-          await this.staffRepo.update(staff.id, { totpRecoveryHashes: hashes });
+          const [used] = hashes.splice(i, 1);
+          // Single use, decided by the database: of several sign-ins arriving together with the same code, only one still finds it in the list
+          const res = await this.staffRepo
+            .createQueryBuilder()
+            .update(Staff)
+            .set({ totpRecoveryHashes: () => 'totp_recovery_hashes - :used' })
+            .where('id = :id AND jsonb_exists(totp_recovery_hashes, :used)', { id: staff.id, used })
+            .execute();
+          if (!res.affected) break;
           await this.record(staff, 'TWO_FACTOR_RECOVERY_CODE_USED', `Signed in with a recovery code (${hashes.length} left)`);
           this.limiter.succeed(staff.id);
           return true;

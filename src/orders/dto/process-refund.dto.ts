@@ -1,4 +1,4 @@
-import { IsIn, IsNotEmpty, IsNumber, IsOptional, IsPositive, IsString, MinLength } from 'class-validator';
+import { IsIn, IsNotEmpty, IsNumber, IsOptional, IsPositive, IsString, MaxLength, MinLength } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class ProcessRefundDto {
@@ -22,9 +22,11 @@ export class ProcessRefundDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(120)
   providerReference?: string;
 
   @IsNotEmpty({ message: 'idempotencyKey is required to prevent duplicate refunds' })
   @IsString()
+  @MaxLength(100)
   idempotencyKey: string;
 }

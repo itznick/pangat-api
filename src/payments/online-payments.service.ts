@@ -300,6 +300,20 @@ export class OnlinePaymentsService implements OnModuleInit, OnlineRefunder {
 
   /** Refund requested from Pangat for an order paid online (see OrdersService.processRefund, method RAZORPAY). */
   async refundForOrder(orderId: string, amountRupees: number, idempotencyKey: string): Promise<string> {
+    // Razorpay may already have made this refund: an earlier attempt that failed on our side afterwards, or the owner in Razorpay's own
+    // dashboard. While more has gone back at Razorpay than the order has on record, record that refund instead of sending the money again.
+    const made = rowsOf(
+      await this.ds.query(
+        `SELECT r.razorpay_refund_id AS id FROM order_payment_refunds r JOIN order_payments p ON p.id = r.order_payment_id
+          WHERE p.order_id = $1 AND p.failure_reason IS NULL AND r.amount_paise = $2
+            AND NOT EXISTS (SELECT 1 FROM order_refunds o WHERE o.order_id = $1 AND o.provider_reference = r.razorpay_refund_id)
+            AND (SELECT COALESCE(SUM(x.refunded_paise), 0) FROM order_payments x WHERE x.order_id = $1 AND x.failure_reason IS NULL)
+                - (SELECT COALESCE(SUM(o.amount), 0) * 100 FROM order_refunds o WHERE o.order_id = $1 AND o.method IN ('RAZORPAY','GATEWAY_VERIFIED')) >= $2
+          ORDER BY r.created_at LIMIT 1`,
+        [orderId, Math.round(amountRupees * 100)],
+      ),
+    )[0];
+    if (made) return String(made.id);
     const op = await this.repo.findOne({ where: [{ orderId, status: 'CAPTURED' as const }, { orderId, status: 'PARTIALLY_REFUNDED' as const }], order: { createdAt: 'DESC' } });
     if (!op) throw new BadRequestException('This order was not paid online, so it cannot be refunded through Razorpay.');
     const amountPaise = Math.round(amountRupees * 100);

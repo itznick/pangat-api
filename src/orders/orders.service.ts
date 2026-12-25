@@ -1195,6 +1195,24 @@ export class OrdersService {
     return o.paymentStatus === PaymentStatus.PAID && o.orderStatus === OrderStatus.COMPLETED;
   }
 
+  /**
+   * A Razorpay refund waits for Razorpay while its transaction (and database connection) is open. At most this many at a time, so a slow
+   * gateway or a burst of refunds can never take the whole connection pool and stop ordering for everybody.
+   */
+  private razorpaySlots = 3;
+  private readonly razorpayQueue: Array<() => void> = [];
+  private async withRazorpaySlot<T>(work: () => Promise<T>): Promise<T> {
+    if (this.razorpaySlots > 0) this.razorpaySlots--;
+    else await new Promise<void>((resolve) => this.razorpayQueue.push(resolve));
+    try {
+      return await work();
+    } finally {
+      const next = this.razorpayQueue.shift();
+      if (next) next();
+      else this.razorpaySlots++;
+    }
+  }
+
   async processRefund(
     id: string,
     dto: ProcessRefundDto,
@@ -1211,27 +1229,14 @@ export class OrdersService {
       .update(JSON.stringify({ m: dto.refundMethod, a: dto.amount ?? null, r: String(dto.reason || '').trim(), p: dto.refundMethod === 'RAZORPAY' ? '' : String(dto.providerReference || '').trim() }))
       .digest('hex');
 
-    // Refund an online payment back to the customer through the restaurant's own Razorpay account. This runs BEFORE the credit note, so
-    // it is checked first; Razorpay's idempotency key makes a retried request return the same refund, so nothing is ever refunded twice.
-    if (dto.refundMethod === 'RAZORPAY') {
-      if (!this.onlinePayments) throw new BadRequestException('Refunding through Razorpay is not available.');
-      const replay = (await this.orderRepo.manager.query('SELECT 1 FROM order_refunds WHERE order_id = $1 AND idempotency_key = $2', [order.id, dto.idempotencyKey]))[0];
-      if (!replay) {
-        if (!OrdersService.canRefund(order)) {
-          throw new BadRequestException(`Cannot process refund for order with payment status ${order.paymentStatus}. A paid order is refunded by cancelling it, or directly once it has been served.`);
-        }
-        const refundable = Math.max(0, Math.round((Number(order.totalAmount) - Number(order.refundAmount || 0)) * 100) / 100);
-        const wanted = dto.amount !== undefined ? Math.round(Number(dto.amount) * 100) / 100 : refundable;
-        if (wanted <= 0 || wanted > refundable) throw new BadRequestException(`Requested refund amount ₹${wanted.toFixed(2)} exceeds maximum refundable amount of ₹${refundable.toFixed(2)}.`);
-        dto = { ...dto, amount: wanted, providerReference: await this.onlinePayments.refundForOrder(order.id, wanted, dto.idempotencyKey) };
-      }
-    }
+    if (dto.refundMethod === 'RAZORPAY' && !this.onlinePayments) throw new BadRequestException('Refunding through Razorpay is not available.');
 
     // ONE transaction: lock the order, claim the idempotency key in the database, re-check the refundable amount on the locked row,
     // issue the credit note, update the order and write the audit record. Two simultaneous requests are serialised by the lock, and the
     // UNIQUE (order_id, idempotency_key) constraint makes "one refund per key" a database fact. A rolled-back request leaves no credit note
     // number, no refund row and no audit record behind.
-    return this.orderRepo.manager.transaction(async (em) => {
+    let replayed = false;
+    const settle = () => this.orderRepo.manager.transaction(async (em) => {
       const locked = await this.lockOrder(em, order.id);
 
       // Idempotent replay: the key was already used on this order
@@ -1243,6 +1248,7 @@ export class OrdersService {
             code: 'IDEMPOTENCY_KEY_REUSED',
           });
         }
+        replayed = true;
         return locked; // same key, same refund: the original result, nothing new happens
       }
 
@@ -1267,11 +1273,17 @@ export class OrdersService {
         );
       }
 
+      // Send an online payment back through the restaurant's own Razorpay account. Done while the order is LOCKED: a cash refund (or another
+      // Razorpay refund) of the same money waits, then sees this one, so the guest can never be paid back twice. If anything after this fails,
+      // nothing is recorded on the order, and the next attempt picks up the refund Razorpay already made (see refundForOrder).
+      let providerReference = dto.providerReference || null;
+      if (dto.refundMethod === 'RAZORPAY') providerReference = await this.onlinePayments!.refundForOrder(locked.id, refundAmount, dto.idempotencyKey);
+
       // Claim the key (a concurrent duplicate cannot get past the lock above, and the constraint is the second line of defence)
       const claimed = await em.query(
         `INSERT INTO order_refunds (order_id, restaurant_id, idempotency_key, request_hash, method, amount, reason, provider_reference, requested_by)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (order_id, idempotency_key) DO NOTHING RETURNING id`,
-        [locked.id, locked.restaurantId, dto.idempotencyKey, requestHash, dto.refundMethod, refundAmount, dto.reason, dto.providerReference || null, staffUser?.id || null],
+        [locked.id, locked.restaurantId, dto.idempotencyKey, requestHash, dto.refundMethod, refundAmount, dto.reason, providerReference, staffUser?.id || null],
       );
       if (!claimed.length) return locked; // lost a race that the lock should have prevented: the winner's result stands
 
@@ -1305,12 +1317,16 @@ export class OrdersService {
           refundMethod: dto.refundMethod,
           refundAmount,
           totalRefunded: nextTotalRefunded,
-          providerReference: dto.providerReference || null,
+          providerReference,
           finalPaymentStatus: persisted.paymentStatus,
         },
       }, em);
       return persisted;
     });
+    const refunded = dto.refundMethod === 'RAZORPAY' ? await this.withRazorpaySlot(settle) : await settle();
+    // Other screens of the outlet (and the guest's) must not go on offering a refund that has been made
+    if (!replayed) this.eventsGateway.emitOrderUpdated(refunded.id, refunded, refunded.restaurant?.slug ?? order.restaurant?.slug);
+    return refunded;
   }
 
   /**

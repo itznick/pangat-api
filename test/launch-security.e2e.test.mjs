@@ -161,3 +161,29 @@ describe('platform administrators', () => {
     assert.equal((await order()).status, 201)
   })
 })
+
+describe('one-time secrets and unusable filters', () => {
+  it('a reset link sent many times at once changes the password once', async () => {
+    const o = await owner(), raw = crypto.randomBytes(32).toString('hex')
+    const staff = (await db.query("UPDATE staff SET reset_token_hash = $1, reset_token_expires_at = now() + interval '1 hour' WHERE organization_id = $2 AND role = 'SUPER_OWNER' RETURNING id", [crypto.createHash('sha256').update(raw).digest('hex'), o.organizationId])).rows[0]
+    const all = await Promise.all(Array.from({ length: 5 }, (_, i) => call('POST', '/auth/reset-password', { body: { token: raw, newPassword: `Fresh-Papaya-88${i}1` } })))
+    assert.deepEqual(all.map((r) => r.status).sort(), [200, 400, 400, 400, 400])
+    assert.equal((await db.query("SELECT count(*)::int AS n FROM audit_logs WHERE action = 'PASSWORD_RESET_COMPLETED' AND entity_id = $1", [staff.id])).rows[0].n, 1)
+  })
+  it('a recovery code sent many times at once signs in once', async () => {
+    const o = await owner(), code = 'ABCDE-FGHJK'
+    const { createRequire } = await import('node:module')
+    const bcrypt = createRequire(import.meta.url)('bcrypt')
+    const hashes = [await bcrypt.hash('ABCDEFGHJK', 4), await bcrypt.hash('ZZZZZZZZZZ', 4)]
+    const email = (await db.query("UPDATE staff SET totp_enabled = true, totp_recovery_hashes = $1::jsonb WHERE organization_id = $2 AND role = 'SUPER_OWNER' RETURNING email", [JSON.stringify(hashes), o.organizationId])).rows[0].email
+    const all = await Promise.all(Array.from({ length: 4 }, () => call('POST', '/auth/login', { body: { email, password: PW, totp: code } })))
+    assert.equal(all.filter((r) => r.data?.accessToken).length, 1, all.map((r) => `${r.status} ${r.message}`).join(' | '))
+  })
+  it('a date or page size nobody can use is not a server error', async () => {
+    const { accessToken: token } = await platformAdmin(null)
+    for (const path of ['/admin/dashboard?from=garbage', '/admin/payments/overview?from=garbage', '/admin/payments?from=garbage', '/admin/events?limit=-5', '/admin/alerts/deliveries?limit=-5']) {
+      const r = await call('GET', path, { token })
+      assert.ok(r.status < 500 && r.status !== 404, `${path}: ${r.status} ${r.message}`)
+    }
+  })
+})

@@ -10,6 +10,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Max,
   Min,
   ValidateNested,
 } from 'class-validator';
@@ -22,6 +23,7 @@ export class RecipeIngredientDto {
 
   @IsNumber({ maxDecimalPlaces: 3 })
   @Min(0.001)
+  @Max(99_999_999, { message: 'That quantity is too large' })
   quantity: number;
 
   @IsEnum(UnitOfMeasure)

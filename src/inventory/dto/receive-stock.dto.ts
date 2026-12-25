@@ -9,6 +9,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Max,
   Min,
   ValidateNested,
 } from 'class-validator';
@@ -20,14 +21,16 @@ export class ReceivedItemDto {
   ingredientId: string;
 
   @Type(() => Number)
-  @IsNumber()
+  @IsNumber({ maxDecimalPlaces: 3 }, { message: 'Received quantity must be a number with at most 3 decimals' })
   @Min(0.001, { message: 'Received quantity must be greater than 0' })
+  @Max(99_999_999, { message: 'That quantity is too large' })
   quantity: number;
 
   @IsOptional()
   @Type(() => Number)
   @IsNumber()
   @Min(0)
+  @Max(9_999_999, { message: 'That cost is too large' })
   costPerUnit?: number;
 
   @IsOptional()

@@ -14,6 +14,11 @@ import { Type } from 'class-transformer';
 import { StockMovementType } from '../../common/enums/index.js';
 
 export class StockMovementQueryDto {
+  /** Read by TenantGuard and the controller; it must be declared here too, or the whitelist refuses every ledger request. */
+  @IsUUID()
+  @IsOptional()
+  restaurantId?: string;
+
   @IsUUID()
   @IsOptional()
   ingredientId?: string;

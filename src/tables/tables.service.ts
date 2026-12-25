@@ -8,6 +8,7 @@ import { Order } from '../orders/entities/order.entity.js';
 import { TableStatus, OrderStatus } from '../common/enums/index.js';
 import { authoriseLimitOverride } from '../subscriptions/subscription-access.js';
 import { loadCapacityContext, reserveTableCapacity } from '../subscriptions/capacity.js';
+import { EventsGateway } from '../events/events.gateway.js';
 import { CreateTableDto } from './dto/create-table.dto.js';
 
 @Injectable()
@@ -21,6 +22,8 @@ export class TablesService {
     private readonly dataSource?: DataSource,
     @Optional()
     private readonly auditService?: AuditService,
+    @Optional()
+    private readonly eventsGateway?: EventsGateway,
   ) {}
 
   async findAll(restaurantId?: string, restaurantSlug?: string): Promise<Table[]> {
@@ -61,7 +64,11 @@ export class TablesService {
       throw new ForbiddenException('Access denied: Table does not belong to authorized restaurant');
     }
     table.status = status;
-    return this.tableRepo.save(table);
+    const saved = await this.tableRepo.save(table);
+    // The other floor screens of the outlet show it at once, as they do when an order changes the table
+    const outlet = await this.restaurantRepo.findOne({ where: { id: table.restaurantId } });
+    if (outlet) this.eventsGateway?.emitTableStatus(outlet.slug, saved);
+    return saved;
   }
 
   async create(dto: CreateTableDto, actor?: any): Promise<Table> {
@@ -99,6 +106,10 @@ export class TablesService {
       // The plan limit is checked under the outlet's row lock, in the same transaction as the insert: two simultaneous
       // requests cannot both pass the count, and an outlet that is already over its limit cannot add another table
       await reserveTableCapacity(em, restaurant.id, ctx, 1, override, 'table');
+      // That lock also puts two people adding the same table one behind the other: the second must see the first one's table
+      if (await em.getRepository(Table).findOne({ where: { restaurantId: restaurant.id, tableNumber: cleanNum } })) {
+        throw new BadRequestException(`Table '${cleanNum}' already exists for this outlet`);
+      }
       const persisted = await em.getRepository(Table).save(table);
       await this.auditService?.record({
         restaurantId: restaurant.id, organizationId: restaurant.organizationId, entityType: 'TABLE', entityId: persisted.id, action: 'TABLE_ADDED',
@@ -125,8 +136,8 @@ export class TablesService {
       );
     }
 
-    if (this.dataSource) {
-      const activeOrderCount = await this.dataSource.getRepository(Order).count({
+    const assertNoOpenOrders = async (orders: Pick<Repository<Order>, 'count'>) => {
+      const activeOrderCount = await orders.count({
         where: {
           restaurantId: table.restaurantId,
           tableNumber: table.tableNumber,
@@ -138,9 +149,13 @@ export class TablesService {
           `Cannot remove table '${table.tableNumber}' while it has ${activeOrderCount} active dining order(s) in progress`,
         );
       }
-    }
+    };
+    if (this.dataSource) await assertNoOpenOrders(this.dataSource.getRepository(Order));
 
     await this.tableRepo.manager.transaction(async (em) => {
+      // Decided again on the locked table: an order being placed at this moment holds it until it is saved (see OrdersService.create)
+      await em.query('SELECT 1 FROM tables WHERE id = $1 FOR UPDATE', [table.id]);
+      await assertNoOpenOrders(em.getRepository(Order));
       await this.auditService?.record({
         restaurantId: table.restaurantId, entityType: 'TABLE', entityId: table.id, action: 'TABLE_REMOVED',
         staffId: actor?.id, staffName: actor?.name, staffRole: actor?.role, staffEmail: actor?.email, metadata: { tableNumber: table.tableNumber },

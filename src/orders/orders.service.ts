@@ -15,7 +15,7 @@ import {
 } from '@nestjs/common';
 import { getOrderingStatus, resolveOperations, upiOffered } from '../restaurants/operations.js';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource, EntityManager } from 'typeorm';
+import { Repository, DataSource, EntityManager, In, Not } from 'typeorm';
 import { appliedServiceRate, computeTotals, fromPaise, gstRateForBill, offeredServiceRate, serviceChargeIncluded, taxSplitForCredit, toPaise, verifyModifiers } from './order-pricing.js';
 import { InsufficientStockException } from '../inventory/insufficient-stock.exception.js';
 
@@ -319,6 +319,11 @@ export class OrdersService {
     let savedOrder: Order;
     try {
       savedOrder = await this.dataSource.transaction(async (em) => {
+        // Hold the table for the length of the order: a table being removed at this moment waits, sees the order and stays (see TablesService.remove)
+        if (table) {
+          const gone = await em.query('SELECT 1 AS gone WHERE NOT EXISTS (SELECT 1 FROM tables WHERE id = $1 FOR KEY SHARE)', [table.id]);
+          if (gone.length) throw new BadRequestException(`Table '${table.tableNumber}' was just removed. Please ask the staff for help.`);
+        }
         const persisted = await em.getRepository(Order).save(order);
         if (this.inventoryService && deductStock) {
           await this.inventoryService.deductInventoryForOrder(
@@ -1549,7 +1554,10 @@ export class OrdersService {
       where: {
         restaurantId: order.restaurantId,
         tableNumber: order.tableNumber,
+        // open orders only: a busy table has thousands of closed ones, and this runs on every status change
+        orderStatus: Not(In([OrderStatus.COMPLETED, OrderStatus.CANCELLED])),
       },
+      loadEagerRelations: false,
     });
 
     const activeOrders = allTableOrders.filter(

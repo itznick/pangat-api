@@ -1,4 +1,4 @@
-import { Equals, IsBoolean, IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
+import { Equals, IsBoolean, IsNotEmpty, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 
 export class CreateLeadDto {
   @IsString()
@@ -14,6 +14,7 @@ export class CreateLeadDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(40)
+  @Matches(/^(\D*\d){10,15}\D*$/, { message: 'Enter a phone number we can reach you on, with all 10 digits' })
   phone: string;
 
   @IsString()

@@ -80,9 +80,10 @@ before(async () => {
     await db.query(`INSERT INTO staff (name, email, password_hash, role, is_platform_admin, platform_role) VALUES ('Root Admin', $1, $2, 'PLATFORM_SUPER_ADMIN', true, 'OWNER')`, [email, await bcrypt.hash(PW, 10)]);
   }
   OWNER = { email, token: (await call('POST', '/auth/login', { body: { email, password: PW } })).data.accessToken };
+  await setSettings({ 'security.guestOrderOtp': false }); // this suite configures email to test alerts; order codes have their own suite (launch-guest-checks)
 });
 after(async () => {
-  await setSettings({ 'notifications.emailAlerts': false, 'notifications.alertEmails': null, 'email.smtpHost': null, 'email.smtpPort': null, 'general.selfSignupEnabled': true });
+  await setSettings({ 'notifications.emailAlerts': false, 'notifications.alertEmails': null, 'email.smtpHost': null, 'email.smtpPort': null, 'security.guestOrderOtp': null, 'general.selfSignupEnabled': true });
   smtp.close(); await db.end();
 });
 

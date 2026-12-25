@@ -4,6 +4,10 @@ import * as crypto from 'crypto';
 import { SETTINGS, SETTING_BY_KEY, SETTING_GROUPS, SettingDef } from './settings.registry.js';
 import { resolveSettingsKey } from '../common/security/secrets.js';
 import { PRIVACY_POLICY_VERSION } from './compliance.js';
+import { resolveEmailProvider } from '../common/services/email-delivery.service.js';
+
+/** Switches that do nothing without an email provider. */
+const NEEDS_EMAIL = new Set(['security.adminLoginOtp', 'security.signupEmailOtp', 'security.guestOrderOtp', 'notifications.emailAlerts']);
 
 type Cache = Map<string, unknown>;
 let cache: Cache = new Map();
@@ -110,6 +114,7 @@ export class PlatformSettingsService implements OnModuleInit, OnModuleDestroy {
     await this.refresh();
     const rows: any[] = await this.ds.query('SELECT key, updated_by, updated_at FROM platform_settings');
     const meta = new Map(rows.map((r) => [r.key, r]));
+    const noEmail = !resolveEmailProvider();
     return {
       groups: SETTING_GROUPS,
       settings: SETTINGS.map((d) => {
@@ -117,7 +122,10 @@ export class PlatformSettingsService implements OnModuleInit, OnModuleDestroy {
         const v = cache.get(d.key);
         const base = { ...d, isSet: stored, updatedBy: meta.get(d.key)?.updated_by ?? null, updatedAt: meta.get(d.key)?.updated_at ?? null };
         if (d.secret) return { ...base, value: null, hint: stored && typeof v === 'string' ? `••••${v.slice(-4)}` : null };
-        return { ...base, value: stored ? v : d.default };
+        const value = stored ? v : d.default;
+        // a switch that is on but cannot do its job says so, instead of looking active
+        const warning = value === true && noEmail && NEEDS_EMAIL.has(d.key) ? 'On, but not working yet: no email provider is set up.' : undefined;
+        return { ...base, value, ...(warning ? { warning } : {}) };
       }),
     };
   }

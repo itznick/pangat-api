@@ -205,3 +205,14 @@ describe('asking for a code', () => {
     assert.ok(sent.length <= 5);
   });
 });
+
+describe('a switch that needs email says so while it cannot work', () => {
+  const list = async (kv) => { const s = new PlatformSettingsService({ query: async () => Object.entries(kv).map(([key, value]) => ({ key, value, encrypted: null, is_secret: false })) }); return Object.fromEntries((await s.list()).settings.map((x) => [x.key, x])); };
+  it('order codes: a warning without a provider, none with one or when switched off', async () => {
+    assert.match((await list({}))['security.guestOrderOtp'].warning, /not working yet/);
+    assert.equal((await list({ 'email.smtpHost': 'mail.test' }))['security.guestOrderOtp'].warning, undefined);
+    assert.equal((await list({ 'security.guestOrderOtp': false }))['security.guestOrderOtp'].warning, undefined);
+    assert.equal((await list({}))['security.lockoutMinutes'].warning, undefined);
+    await settings({});
+  });
+});

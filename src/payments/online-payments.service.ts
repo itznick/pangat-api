@@ -399,8 +399,10 @@ export class OnlinePaymentsService implements OnModuleInit, OnlineRefunder {
       if (!op) return 'ignored_not_ours';
       const isNew = await this.recordRefund(op.id, String(refund.id), Number(refund.amount), 'RAZORPAY');
       if (isNew) {
-        // A refund Pangat did not make (done in the restaurant's Razorpay dashboard): flag the order so the owner records it and a credit note is issued
-        const flagged = rowsOf(await this.ds.query(`UPDATE orders SET payment_status = 'REFUND_PENDING' WHERE id = $1 AND payment_status = 'PAID' RETURNING id`, [op.orderId]));
+        // A refund Pangat did not make (done in the restaurant's Razorpay dashboard): flag the order so the owner records it and a credit note is issued.
+        // Never for a payment that settled nothing and is being sent back by us (it has a failure reason): Razorpay can report that refund
+        // before it answers our request, and flagging the order would invite a second refund of the money that DID pay the bill.
+        const flagged = op.failureReason ? [] : rowsOf(await this.ds.query(`UPDATE orders SET payment_status = 'REFUND_PENDING' WHERE id = $1 AND payment_status = 'PAID' RETURNING id`, [op.orderId]));
         await this.audit.record({ restaurantId: op.restaurantId, entityType: 'ORDER', entityId: op.orderId, action: 'ONLINE_REFUND_DETECTED', metadata: { razorpayRefundId: String(refund.id), amountPaise: Number(refund.amount), flaggedForCreditNote: flagged.length > 0 } }).catch(() => undefined);
       }
       return 'processed';

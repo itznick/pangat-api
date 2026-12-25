@@ -639,7 +639,9 @@ export class CheckoutService implements OnModuleInit, CheckoutHooks {
       await this.rzp.cancelSubscription(razorpaySubscriptionId, atCycleEnd);
     } catch (e) {
       const msg = (e as Error).message || '';
-      if (/already|not.*cancel|cancelled|completed|expired/i.test(msg)) return; // nothing left to cancel
+      // Nothing left to cancel? Razorpay's own record decides, never the wording of the error ("cannot be cancelled" may mean it is still running)
+      const now = await this.rzp.fetchSubscription(razorpaySubscriptionId).catch(() => null);
+      if (['cancelled', 'completed', 'expired'].includes(String(now?.status))) return;
       this.logger.error(`Could not cancel Razorpay subscription ${razorpaySubscriptionId}: ${msg}`);
       if (!ctx.alreadyAlerted) await this.platformEvents?.emit('PAYMENT_FAILED', 'CRITICAL', 'A Razorpay subscription could not be cancelled', `Subscription ${razorpaySubscriptionId} must be cancelled by hand in the Razorpay dashboard or the customer may be charged twice. Reason: ${msg}`, { organizationId: ctx.organizationId }).catch(() => undefined);
       throw e;

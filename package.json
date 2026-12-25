@@ -33,7 +33,7 @@
     "test:vendor-payments": "node --test --test-concurrency=1 test/vendor-payments.e2e.test.mjs",
     "test:razorpay": "node --test --test-concurrency=1 test/razorpay-checkout.e2e.test.mjs",
     "test:compliance": "node --test --test-concurrency=1 test/compliance.e2e.test.mjs",
-    "test:launch-billing": "node --test --test-concurrency=1 test/launch-billing.e2e.test.mjs",
+    "test:launch-billing": "node --test --test-concurrency=1 test/launch-billing.e2e.test.mjs test/launch-double-billing.e2e.test.mjs",
     "test:launch-inventory": "node --test --test-concurrency=1 test/launch-inventory.e2e.test.mjs",
     "test:launch-reports": "node --test --test-concurrency=1 test/launch-reports.e2e.test.mjs",
     "test:launch-security": "node --test --test-concurrency=1 test/launch-security.e2e.test.mjs",

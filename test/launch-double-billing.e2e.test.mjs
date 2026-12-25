@@ -93,6 +93,28 @@ describe('An old subscription that keeps charging', () => {
   });
 });
 
+describe('Whether an old subscription has really ended', () => {
+  it('a refusal worded "cannot be cancelled" is a failure while Razorpay still has it running', async () => {
+    const was = fake.refusal;
+    fake.refusal = [400, 'Subscription cannot be cancelled since no billing cycle is going on'];
+    try {
+      const { old } = await upgradeWithFailedCancel('wrd'); // expects the alert and the audit row
+      fake.refuseCancel.delete(old);
+      await sweep();
+      assert.equal(fake.subs.get(old).status, 'cancelled');
+    } finally {
+      fake.refusal = was;
+    }
+  });
+  it('one that was already cancelled raises no alarm', async () => {
+    const { o, id: old } = await paid('alr', 'PANGAT_MINI_M');
+    fake.subs.get(old).status = 'cancelled';
+    ok(await send(charge(ok(await startCheckout(o, 'PANGAT_GROWTH_M')).razorpaySubscriptionId, 'alr2')));
+    assert.equal(cancels(old).length, 1);
+    assert.equal((await alerts(o.orgId, 'could not be cancelled')).length, 0);
+  });
+});
+
 describe('A cancel that failed is tried again by the hourly sweep', () => {
   it('until it works, then never again, with one alert', async () => {
     const { o, old, now } = await upgradeWithFailedCancel('swp');

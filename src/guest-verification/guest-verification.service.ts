@@ -45,10 +45,11 @@ export class GuestVerificationService {
       lead: `Enter this code on the menu page to send your order at ${outlet.name} to the kitchen.`,
     });
     if (!sent) {
+      phoneCodeLimiter.forget(dto.phone); // our failure, not the guest's: the outlet's own limit still stops a flood
       // Every guest of every outlet is stuck while this lasts, so the operator must hear about it (once an hour, without guest details)
       if (alertLimiter.allow('undelivered')) {
         await this.events?.emit('GUEST_CODES_FAILING', 'CRITICAL', 'Guests are not receiving their order codes',
-          'The email provider refused an order code. Check the provider (daily limit, sender address, API key) under Settings > Email. To let guests order meanwhile, switch off "Guests confirm an emailed code before ordering" under Settings > Security.');
+          `Guests cannot order until this is fixed. ${this.otp.lastProblem ?? 'The email provider refused an order code.'} "Send a test email" under Settings > Email shows whether it works again. To let guests order meanwhile, switch off "Guests confirm an emailed code before ordering" under Settings > Security.`);
       }
       throw new HttpException({ message: `We could not send the code just now. Please try again in a minute. ${STAFF_CAN_HELP}`, code: 'CODE_NOT_SENT' }, HttpStatus.SERVICE_UNAVAILABLE);
     }

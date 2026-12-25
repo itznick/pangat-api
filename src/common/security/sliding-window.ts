@@ -24,6 +24,11 @@ export class SlidingWindowLimiter {
     return true;
   }
 
+  /** Takes back the latest event of this key: what it was counted for did not happen. */
+  forget(key: string) {
+    this.hits.get(key)?.pop();
+  }
+
   private prune(now: number) {
     for (const [k, v] of this.hits) if (!v.some((t) => now - t < this.windowMs)) this.hits.delete(k);
   }

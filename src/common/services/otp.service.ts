@@ -35,6 +35,8 @@ const tooMany = (message: string) => new HttpException({ message, code: 'OTP_RAT
 export class OtpService {
   private readonly logger = new Logger(OtpService.name);
   private readonly inFlight = new Set<string>();
+  /** Why the last code could not be sent and what to do about it, for the operator (never shown to a guest). Null once one goes out. */
+  lastProblem: string | null = null;
 
   constructor(
     private readonly ds: DataSource,
@@ -77,11 +79,12 @@ export class OtpService {
     if (recent.per_hour >= OTP_MAX_PER_HOUR) throw tooMany('Too many codes requested. Try again in an hour.');
 
     const code = generateOtp();
+    const hash = hashOtp(purpose, identifier, code);
     await this.ds.query(`UPDATE otp_codes SET consumed_at = now() WHERE purpose = $1 AND identifier = $2 AND consumed_at IS NULL`, [purpose, identifier]);
     await this.ds.query(`INSERT INTO otp_codes (purpose, identifier, code_hash, expires_at) VALUES ($1,$2,$3,$4)`, [
       purpose,
       identifier,
-      hashOtp(purpose, identifier, code),
+      hash,
       new Date(Date.now() + OTP_TTL_MS),
     ]);
 
@@ -100,7 +103,12 @@ export class OtpService {
       htmlContent: mail.html,
       textContent: mail.text,
     });
-    if (!res.delivered) this.logger.warn(`OTP email not delivered (${res.provider})`);
+    this.lastProblem = res.delivered ? null : [res.error, res.fix].filter(Boolean).join(' ') || 'The email provider refused the code.';
+    if (!res.delivered) {
+      this.logger.warn(`OTP email not delivered (${res.provider})`);
+      // A code nobody received must not start the resend wait or use up the hourly allowance
+      await this.ds.query('DELETE FROM otp_codes WHERE purpose = $1 AND identifier = $2 AND code_hash = $3', [purpose, identifier, hash]);
+    }
     return res.delivered;
   }
 

@@ -23,6 +23,11 @@ function fakeDb() {
         rows.push({ id: rows.length + 1, purpose: p[0], identifier: p[1], code_hash: p[2], expires_at: +p[3], attempts: 0, consumed_at: null, created_at: Date.now() })
         return []
       }
+      if (sql.startsWith('DELETE FROM otp_codes')) {
+        const i = rows.findIndex((r) => r.purpose === p[0] && r.identifier === p[1] && r.code_hash === p[2])
+        if (i >= 0) rows.splice(i, 1)
+        return []
+      }
       if (sql.includes('SELECT id, code_hash FROM')) {
         const r = rows.filter((x) => x.purpose === p[0] && x.identifier === p[1] && !x.consumed_at && x.expires_at > Date.now()).sort((a, b) => b.id - a.id)[0]
         return r ? [r] : []

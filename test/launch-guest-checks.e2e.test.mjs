@@ -177,9 +177,10 @@ describe('no order without a confirmed guest', () => {
     const seen = JSON.stringify(must(await call('GET', `/orders?restaurantSlug=${A.slug}`, { token: kitchen }), 200)); assert.ok(seen.length > 100); assert.ok(!seen.includes('@example.com') && !/customerPhone|customerEmail/.test(seen));
   });
   it('when the mail provider refuses, the guest is told what to do and the operator is alerted', async () => {
-    accept = false;
-    try { const r = await ask({ phone: phoneOf(++n), email: `down-${run}@example.com` }); assert.equal(r.status, 503); assert.equal(r.code, 'CODE_NOT_SENT'); assert.match(r.text, /staff member/); } finally { accept = true; }
+    accept = false; const g = { phone: phoneOf(++n), email: `down-${run}@example.com` };
+    try { const r = await ask(g); assert.equal(r.status, 503); assert.equal(r.code, 'CODE_NOT_SENT'); assert.match(r.text, /staff member/); } finally { accept = true; }
     assert.ok((await rows(`SELECT 1 FROM platform_events WHERE type = 'GUEST_CODES_FAILING' AND severity = 'CRITICAL'`)).length >= 1);
+    must(await ask(g), 200, 'the same guest can try again at once'); assert.match(await codeFor(g.email), /^\d{6}$/);
   });
   it('erasing a guest by phone number removes the email as well', async () => {
     const g = await guest(); const o = must(await post(dineIn({ tableNumber: 'T02', tableKey: k2, verificationToken: g.token })), 201);

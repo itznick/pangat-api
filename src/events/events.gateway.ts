@@ -200,6 +200,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
     const rawSlug = typeof data === 'string' ? data : data?.restaurantSlug;
     const slug = String(rawSlug || '').trim().toLowerCase();
     if (!slug) return { status: 'denied', reason: 'restaurantSlug required' };
+    client.data.wanted = { ...client.data.wanted, [kind]: slug }; // the checks below take time: the last outlet asked for wins
     if (!(await this.stillValid(client)) || !(await this.canJoinOutlet(client, slug))) {
       return { status: 'denied', reason: 'unauthorized' };
     }
@@ -220,7 +221,18 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
         kitchenOrg = outlet.organizationId;
       }
     }
+    if (client.data.wanted[kind] !== slug) return { status: 'superseded' };
     const room = `${kind}:${slug}`;
+    // A console shows one outlet at a time: an owner who switches outlet must stop getting the previous outlet's orders and alerts
+    for (const other of [...client.rooms]) {
+      if (!other.startsWith(`${kind}:`) || other === room) continue;
+      client.leave(other);
+      const left = other.slice(kind.length + 1);
+      if (client.rooms.has(`${kind === 'kds' ? 'admin' : 'kds'}:${left}`)) continue; // still watching that outlet on the other feed
+      const watchers = this.outletRooms.get(left);
+      watchers?.delete(client.id);
+      if (watchers?.size === 0) this.outletRooms.delete(left);
+    }
     client.join(room);
     if (kitchenOrg) {
       const u = client.data.user;

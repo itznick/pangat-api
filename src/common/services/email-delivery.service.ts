@@ -88,6 +88,15 @@ export const isEmailConfigured = () => resolveEmailProvider() !== null;
 /** A provider that does not answer must not keep a guest waiting for minutes. */
 const HTTP_TIMEOUT_MS = 12_000;
 
+/** The mail ports hosts tend to block (Render's free plan blocks all three), and the relays that also listen on 2525 for that reason. */
+const BLOCKED_PORTS = new Set([25, 465, 587]);
+const SPARE_PORT = 2525;
+const HAS_SPARE_PORT = /(^|\.)(brevo\.com|sendinblue\.com|sendgrid\.net|mailgun\.org|postmarkapp\.com)$/i;
+
+/** True only when no conversation with the server began, so trying again cannot send the email twice. */
+const neverConnected = (err: any) =>
+  err?.code === 'ECONNREFUSED' || (['ETIMEDOUT', 'ESOCKET', 'ECONNECTION'].includes(err?.code) && /^connect |connection timeout|greeting never received/i.test(String(err?.message)));
+
 /** What the operator should do about a refusal. `status` 0 means the provider could not be reached at all. */
 function howToFix(provider: EmailProvider, status: number, reason: string): string {
   const name = LABEL[provider];
@@ -201,6 +210,39 @@ export class EmailDeliveryService {
     return failed!;
   }
 
+  /** Relays whose usual port turned out to be blocked here, until the next restart */
+  private readonly useSparePort = new Set<string>();
+
+  openSmtp(c: SmtpSettings) {
+    return nodemailer.createTransport({
+      host: c.host,
+      port: c.port,
+      secure: c.port === 465, // the others upgrade with STARTTLS
+      requireTLS: c.port === 587 || c.port === SPARE_PORT, // never send credentials in clear on a submission port
+      ...(c.user ? { auth: { user: c.user, pass: c.pass ?? '' } } : {}),
+      connectionTimeout: 8_000,
+      greetingTimeout: 8_000,
+      socketTimeout: 15_000,
+    });
+  }
+
+  private async sendSmtp(c: SmtpSettings, from: { fromEmail: string; fromName: string }, o: EmailOptions) {
+    const transport = this.openSmtp(c);
+    try {
+      const info = await transport.sendMail({
+        from: { name: from.fromName, address: from.fromEmail },
+        to: o.to,
+        subject: o.subject,
+        html: o.htmlContent,
+        ...(o.textContent ? { text: o.textContent } : {}),
+      });
+      const accepted = Array.isArray(info.accepted) && info.accepted.length > 0;
+      return { ok: accepted, status: accepted ? 250 : 550, messageId: info.messageId };
+    } finally {
+      transport.close();
+    }
+  }
+
   private async dispatch(
     cfg: ProviderConfig,
     from: { fromEmail: string; fromName: string },
@@ -210,28 +252,16 @@ export class EmailDeliveryService {
 
     if (cfg.provider === 'smtp') {
       const c = cfg.smtp!;
-      const transport = nodemailer.createTransport({
-        host: c.host,
-        port: c.port,
-        secure: c.port === 465, // 587/25 upgrade with STARTTLS
-        requireTLS: c.port === 587, // never send credentials in clear on the standard submission port
-        ...(c.user ? { auth: { user: c.user, pass: c.pass ?? '' } } : {}),
-        connectionTimeout: 8_000,
-        greetingTimeout: 8_000,
-        socketTimeout: 15_000,
-      });
+      const spare = BLOCKED_PORTS.has(c.port) && HAS_SPARE_PORT.test(c.host);
+      if (spare && this.useSparePort.has(c.host)) return this.sendSmtp({ ...c, port: SPARE_PORT }, from, o);
       try {
-        const info = await transport.sendMail({
-          from: { name: from.fromName, address: from.fromEmail },
-          to: o.to,
-          subject: o.subject,
-          html: o.htmlContent,
-          ...(o.textContent ? { text: o.textContent } : {}),
-        });
-        const accepted = Array.isArray(info.accepted) && info.accepted.length > 0;
-        return { ok: accepted, status: accepted ? 250 : 550, messageId: info.messageId };
-      } finally {
-        transport.close();
+        return await this.sendSmtp(c, from, o);
+      } catch (err) {
+        if (!spare || !neverConnected(err)) throw err;
+        this.logger.warn(`${c.host} cannot be reached on port ${c.port}; trying port ${SPARE_PORT}`);
+        const res = await this.sendSmtp({ ...c, port: SPARE_PORT }, from, o);
+        this.useSparePort.add(c.host); // the next guest does not wait for the blocked port again
+        return res;
       }
     }
 

@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, HttpCode, NotFoundException, Param, ParseUUIDPipe, Patch, Post, Put, Query, Req, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, HttpCode, HttpException, HttpStatus, NotFoundException, Param, ParseUUIDPipe, Patch, Post, Put, Query, Req, UseGuards } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { RolesGuard } from '../common/guards/roles.guard.js';
@@ -18,6 +18,9 @@ import { CommsService, TEMPLATE_VARIABLES } from './comms.service.js';
 import { MonitoringService } from './monitoring.service.js';
 import { JobsService } from './jobs.service.js';
 import { ExportsService } from './exports.service.js';
+import { EmailDeliveryService } from '../common/services/email-delivery.service.js';
+import { renderEmail } from '../common/services/email-template.js';
+import { SlidingWindowLimiter } from '../common/security/sliding-window.js';
 import { SupportService, TICKET_CATEGORIES, TICKET_PRIORITIES, TICKET_STATUSES } from './support.service.js';
 import { FEATURE_CATALOG, isFeatureAvailable } from '../subscriptions/subscription-access.js';
 import { invalidateFeatureCache } from './features.js';
@@ -28,6 +31,7 @@ import {
 } from './dto.js';
 
 const uuid = new ParseUUIDPipe({ version: undefined });
+const testEmailLimiter = new SlidingWindowLimiter(5, 10 * 60_000);
 
 /** Everything the Super Admin console calls. Every route declares the permission it needs; undeclared routes are denied. */
 @Controller('admin')
@@ -48,6 +52,7 @@ export class PlatformController {
     private readonly jobs: JobsService,
     private readonly exportsSvc: ExportsService,
     private readonly support: SupportService,
+    private readonly email: EmailDeliveryService,
   ) {}
 
   // ── session / dashboard ──────────────────────────────────────────────────
@@ -263,6 +268,26 @@ export class PlatformController {
       entityLabel: keys.join(', ').slice(0, 190), summary: `Changed ${keys.length} platform setting(s): ${keys.join(', ')}`.slice(0, 900), changes: diff,
     });
     return withMessage(await this.settings.list(), 'Settings saved');
+  }
+
+  /** Proves that emails (order codes, password links) leave the server, and says what to do when they do not. Only ever writes to the signed-in administrator. */
+  @Post('settings/test-email') @HttpCode(200) @RequirePermission('settings.manage')
+  async testEmail(@Req() req: any) {
+    const actor = actorOf(req);
+    const to = req.user?.email;
+    if (!to) throw new BadRequestException('Your account has no email address to send a test to.');
+    if (!testEmailLimiter.allow(String(to).toLowerCase())) throw new HttpException('You have sent several test emails. Try again in 10 minutes.', HttpStatus.TOO_MANY_REQUESTS);
+    const mail = renderEmail({
+      preheader: 'Emails from Pangat are working.', heading: 'Your test email arrived',
+      paragraphs: ['Pangat can send emails. Guests will receive their order codes, and your team their password links.'],
+    });
+    const res = await this.email.sendTransactionalEmail({ to, subject: 'Pangat test email', htmlContent: mail.html, textContent: mail.text });
+    const senderProblem = res.delivered && res.provider === 'brevo' ? await this.email.senderProblem() : null;
+    await this.audit.record(actor, { action: 'TEST_EMAIL_SENT', category: 'SETTINGS', entityType: 'settings', entityLabel: 'email', summary: res.delivered && !senderProblem ? `Test email accepted by ${res.provider}` : 'Test email failed' });
+    return withMessage({
+      ok: res.delivered && !senderProblem, provider: res.provider, from: this.email.senderAddress(), to,
+      problem: senderProblem ?? res.error ?? null, fix: senderProblem ? null : res.fix ?? null,
+    }, 'Test email');
   }
 
   private async featureCatalog() {

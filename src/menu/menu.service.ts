@@ -41,6 +41,8 @@ export class MenuService {
    */
   private async orderingFor(restaurant: Restaurant) {
     const own = getOrderingStatus(restaurant.operations);
+    const closed = { ...own, accepting: false, reason: 'closed' as const, message: 'This outlet is not taking orders right now. Please ask a staff member.' };
+    if (restaurant.isActive === false) return closed;
     if (!restaurant.organizationId) return own;
     const ds = this.restaurantRepo.manager.connection;
     const [feature, access] = await Promise.all([
@@ -48,7 +50,7 @@ export class MenuService {
       getOrgAccess(ds, restaurant.organizationId),
     ]);
     if (feature.allowed && !access.blocked) return own;
-    return { ...own, accepting: false, reason: 'closed' as const, message: 'This outlet is not taking orders right now. Please ask a staff member.' };
+    return closed;
   }
 
   async getPublicMenu(restaurantSlug: string) {

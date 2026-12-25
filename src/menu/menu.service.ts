@@ -1,3 +1,4 @@
+import { guestVerificationChannel } from '../guest-verification/guest-proof.js';
 import { EventsGateway } from '../events/events.gateway.js';
 import { AuditService } from '../audit/audit.service.js';
 import { Optional, Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
@@ -73,7 +74,7 @@ export class MenuService {
       order: { name: 'ASC' },
     });
 
-    const tables = await this.restaurantRepo.manager.getRepository(Table).find({ where: { restaurantId: restaurant.id }, select: { id: true, tableNumber: true } });
+    const tables = await this.restaurantRepo.manager.getRepository(Table).find({ where: { restaurantId: restaurant.id }, select: { id: true, tableNumber: true, qrToken: true } });
 
     const onlineOn = this.dataSource ? await onlineOffered(this.dataSource, restaurant) : false;
     return {
@@ -105,6 +106,8 @@ export class MenuService {
           };
         })(),
         ordering: await this.orderingFor(restaurant),
+        /** What this API checks on a guest order. The guest page sends the matching fields only when it finds this (older APIs refuse them). */
+        guestChecks: { tableKey: true, verify: guestVerificationChannel() },
       },
       categories: categories.map((c) => ({
         id: c.id,

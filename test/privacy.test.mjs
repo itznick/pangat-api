@@ -105,6 +105,7 @@ describe('retention sweep', () => {
     const r = await runPrivacyRetention(ds)
     assert.deepEqual(r, { ordersAnonymised: 3, leadsDeleted: 3 })
     assert.equal(queries[0].p[0], '6'); assert.match(queries[0].sql, /order_status IN \('COMPLETED','CANCELLED'\)/); assert.ok(!/total_amount|subtotal|gst/.test(queries[0].sql)); assert.equal(queries[1].p[0], '10')
+    assert.match(queries[0].sql, /customer_email = NULL/); assert.ok(queries.some((q) => /DELETE FROM otp_codes/.test(q.sql)), 'addresses that codes went to are not kept')
     queries.length = 0
     await setSettings({ 'compliance.dinerDataRetentionMonths': 0 })
     assert.equal((await runPrivacyRetention(ds)).ordersAnonymised, 0)

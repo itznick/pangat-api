@@ -5,7 +5,7 @@ import { EmailDeliveryService, isEmailConfigured } from './email-delivery.servic
 import { renderEmail } from './email-template.js';
 import { resolveSettingsKey } from '../security/secrets.js';
 
-export type OtpPurpose = 'LOGIN' | 'SIGNUP';
+export type OtpPurpose = 'LOGIN' | 'SIGNUP' | 'ORDER';
 
 export const OTP_LENGTH = 6;
 export const OTP_TTL_MS = 10 * 60_000;
@@ -13,9 +13,11 @@ export const OTP_MAX_ATTEMPTS = 5;
 export const OTP_RESEND_COOLDOWN_MS = 60_000;
 export const OTP_MAX_PER_HOUR = 5;
 
-const PURPOSE_COPY: Record<OtpPurpose, { subject: string; lead: string }> = {
-  LOGIN: { subject: 'Your Pangat sign-in code', lead: 'Use this code to finish signing in to Pangat.' },
-  SIGNUP: { subject: 'Verify your email for Pangat', lead: 'Use this code to verify your email and create your Pangat account.' },
+/** `ignore` ends the sentence "If you did not ask for it, you can ignore this email": what someone else could do with the request. */
+const PURPOSE_COPY: Record<OtpPurpose, { subject: string; lead: string; ignore: string }> = {
+  LOGIN: { subject: 'Your Pangat sign-in code', lead: 'Use this code to finish signing in to Pangat.', ignore: 'nobody can use it without your password' },
+  SIGNUP: { subject: 'Verify your email for Pangat', lead: 'Use this code to verify your email and create your Pangat account.', ignore: 'no account is created without the code' },
+  ORDER: { subject: 'Your order code', lead: 'Enter this code on the menu page to send your order to the kitchen.', ignore: 'no order is placed without the code' },
 };
 
 /** HMAC (not a bare hash): a 6-digit code has only 1M values, so an unsalted hash in a leaked table would be trivially reversible. */
@@ -32,6 +34,7 @@ const tooMany = (message: string) => new HttpException({ message, code: 'OTP_RAT
 @Injectable()
 export class OtpService {
   private readonly logger = new Logger(OtpService.name);
+  private readonly inFlight = new Set<string>();
 
   constructor(
     private readonly ds: DataSource,
@@ -47,8 +50,20 @@ export class OtpService {
    * Create a fresh code and email it. Older unused codes for the same purpose + address are invalidated.
    * Throws 429 on resend-too-soon or too many codes in an hour; returns false if the provider refused the mail.
    */
-  async issue(purpose: OtpPurpose, rawEmail: string, name?: string | null): Promise<boolean> {
+  async issue(purpose: OtpPurpose, rawEmail: string, name?: string | null, copyOverride: { subject?: string; lead?: string } = {}): Promise<boolean> {
     const identifier = rawEmail.trim().toLowerCase();
+    // Two requests at the same moment would both pass the cooldown below, before either has stored its code
+    const flight = `${purpose}:${identifier}`;
+    if (this.inFlight.has(flight)) throw tooMany('Please wait a moment before requesting another code.');
+    this.inFlight.add(flight);
+    try {
+      return await this.send(purpose, identifier, name, { ...PURPOSE_COPY[purpose], ...copyOverride });
+    } finally {
+      this.inFlight.delete(flight);
+    }
+  }
+
+  private async send(purpose: OtpPurpose, identifier: string, name: string | null | undefined, copy: { subject: string; lead: string; ignore: string }): Promise<boolean> {
     const [recent] = await this.ds.query(
       `SELECT COUNT(*) FILTER (WHERE created_at > now() - interval '1 hour')::int AS per_hour,
               MAX(created_at) AS last_at
@@ -70,7 +85,6 @@ export class OtpService {
       new Date(Date.now() + OTP_TTL_MS),
     ]);
 
-    const copy = PURPOSE_COPY[purpose];
     const mins = OTP_TTL_MS / 60_000;
     const mail = renderEmail({
       preheader: `Your code is ${code}. It expires in ${mins} minutes.`,
@@ -78,7 +92,7 @@ export class OtpService {
       name,
       paragraphs: [copy.lead],
       code,
-      note: `This code expires in ${mins} minutes and works once. If you did not ask for it, you can ignore this email: nobody can use it without your password. Never share it with anyone, including Pangat staff.`,
+      note: `This code expires in ${mins} minutes and works once. If you did not ask for it, you can ignore this email: ${copy.ignore}. Never share it with anyone, including Pangat staff.`,
     });
     const res = await this.email.sendTransactionalEmail({
       to: identifier,
@@ -97,20 +111,20 @@ export class OtpService {
     if (!new RegExp(`^\\d{${OTP_LENGTH}}$`).test(clean)) return false;
 
     const [row] = await this.ds.query(
-      `SELECT id, code_hash, attempts FROM otp_codes
+      `SELECT id, code_hash FROM otp_codes
        WHERE purpose = $1 AND identifier = $2 AND consumed_at IS NULL AND expires_at > now()
        ORDER BY created_at DESC LIMIT 1`,
       [purpose, identifier],
     );
-    if (!row || row.attempts >= OTP_MAX_ATTEMPTS) return false;
+    if (!row) return false;
+    // Take one of the attempts BEFORE comparing, in one statement: guesses sent at the same moment cannot share an attempt
+    const taken = await this.ds.query('UPDATE otp_codes SET attempts = attempts + 1 WHERE id = $1 AND attempts < $2 RETURNING id', [row.id, OTP_MAX_ATTEMPTS]);
+    if ((Array.isArray(taken?.[0]) ? taken[0] : taken).length === 0) return false;
 
     const given = Buffer.from(hashOtp(purpose, identifier, clean));
     const stored = Buffer.from(row.code_hash);
     const ok = given.length === stored.length && crypto.timingSafeEqual(given, stored);
-    if (!ok) {
-      await this.ds.query('UPDATE otp_codes SET attempts = attempts + 1 WHERE id = $1', [row.id]);
-      return false;
-    }
+    if (!ok) return false;
     // Atomic single use: a concurrent second submission of the same code loses this race
     const done = await this.ds.query('UPDATE otp_codes SET consumed_at = now() WHERE id = $1 AND consumed_at IS NULL RETURNING id', [row.id]);
     return (Array.isArray(done?.[0]) ? done[0] : done).length > 0;

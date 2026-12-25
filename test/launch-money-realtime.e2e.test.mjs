@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import bcrypt from 'bcrypt';
 import pg from 'pg';
 import { io } from 'socket.io-client';
+import { tableKey } from './support/table-key.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DB = process.env.DATABASE_URL;
@@ -304,7 +305,7 @@ describe('tables', () => {
     for (let i = 0; i < 12; i++) {
       const t = (await add(`Z${i}`)).data;
       const [o, del] = await Promise.all([
-        place(A, { orderType: 'DINE_IN', tableNumber: `Z${i}`, customerName: undefined, consentAccepted: undefined }),
+        place(A, { orderType: 'DINE_IN', tableNumber: `Z${i}`, tableKey: t.qrToken, customerName: undefined, consentAccepted: undefined }),
         sleep(i).then(() => call('DELETE', `/tables/${t.id}`, { token: A.token })),
       ]);
       await sleep(30);

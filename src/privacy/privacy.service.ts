@@ -147,7 +147,7 @@ export class PrivacyService {
     if (key.length < 10) throw new BadRequestException('Enter a full 10-digit phone number');
     const orders = await this.ds.query(
       `SELECT o.id, o.created_at AS "createdAt", r.name AS restaurant, o.order_type AS "orderType", o.order_status AS status, o.total_amount AS total,
-              o.customer_name AS "customerName", o.delivery_address AS "deliveryAddress", o.consent_version AS "consentVersion", o.consent_at AS "consentAt"
+              o.customer_name AS "customerName", o.customer_email AS "customerEmail", o.delivery_address AS "deliveryAddress", o.consent_version AS "consentVersion", o.consent_at AS "consentAt"
        FROM orders o JOIN restaurants r ON r.id = o.restaurant_id
        WHERE right(regexp_replace(o.customer_phone, '\\D', '', 'g'), 10) = $1 ORDER BY o.created_at DESC LIMIT 500`,
       [key],
@@ -167,7 +167,7 @@ export class PrivacyService {
     if (key.length < 10) throw new BadRequestException('Enter a full 10-digit phone number');
     const orders = (await this.ds.query(
       `WITH erased AS (
-         UPDATE orders SET customer_name = NULL, customer_phone = NULL, delivery_address = NULL, delivery_instructions = NULL,
+         UPDATE orders SET customer_name = NULL, customer_phone = NULL, customer_email = NULL, delivery_address = NULL, delivery_instructions = NULL,
            feedback = CASE WHEN feedback IS NULL THEN NULL ELSE feedback - 'comment' END
          WHERE right(regexp_replace(customer_phone, '\\D', '', 'g'), 10) = $1 RETURNING id),
        item_notes AS (UPDATE order_items SET notes = NULL WHERE notes IS NOT NULL AND order_id IN (SELECT id FROM erased))

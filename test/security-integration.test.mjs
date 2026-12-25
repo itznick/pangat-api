@@ -352,7 +352,7 @@ describe('4. P1: Order Pricing, Verification & Public Tracking Security', () => 
       findOne: async () => ({ id: 'rest-A1', name: 'Cafe A1', gstPercentage: 5, slug: 'cafe-a1' }),
     }
     const mockTableRepo = {
-      findOne: async () => ({ id: 'tbl-1', tableNumber: 'T01', status: 'VACANT' }),
+      findOne: async () => ({ id: 'tbl-1', tableNumber: 'T01', status: 'VACANT', qrToken: 'table-key' }),
       save: async () => {},
     }
     const mockGateway = {
@@ -377,6 +377,7 @@ describe('4. P1: Order Pricing, Verification & Public Tracking Security', () => 
     const manipulatedDto = {
       restaurantSlug: 'cafe-a1',
       tableNumber: 'T01',
+      tableKey: 'table-key',
       items: [
         {
           menuItemId: 'dish-1',
@@ -410,7 +411,7 @@ describe('4. P1: Order Pricing, Verification & Public Tracking Security', () => 
       { findOne: async () => null },
       {},
       { findOne: async () => ({ id: 'rest-A1', name: 'Cafe A1' }) },
-      { findOne: async () => ({ id: 'tbl-1', tableNumber: 'T01' }) },
+      { findOne: async () => ({ id: 'tbl-1', tableNumber: 'T01', qrToken: 'table-key' }) },
       { findOne: async () => foreignDish },
       {},
       {},
@@ -422,6 +423,7 @@ describe('4. P1: Order Pricing, Verification & Public Tracking Security', () => 
           {
             restaurantSlug: 'cafe-a1',
             tableNumber: 'T01',
+            tableKey: 'table-key',
             items: [{ menuItemId: 'dish-foreign', quantity: 1 }],
           },
           'key-2',
@@ -444,7 +446,7 @@ describe('4. P1: Order Pricing, Verification & Public Tracking Security', () => 
       { findOne: async () => null },
       {},
       { findOne: async () => ({ id: 'rest-A1', name: 'Cafe A1' }) },
-      { findOne: async () => ({ id: 'tbl-1', tableNumber: 'T01' }) },
+      { findOne: async () => ({ id: 'tbl-1', tableNumber: 'T01', qrToken: 'table-key' }) },
       { findOne: async () => unavailableDish },
       {},
       {},
@@ -456,6 +458,7 @@ describe('4. P1: Order Pricing, Verification & Public Tracking Security', () => 
           {
             restaurantSlug: 'cafe-a1',
             tableNumber: 'T01',
+            tableKey: 'table-key',
             items: [{ menuItemId: 'dish-soldout', quantity: 1 }],
           },
           'key-3',

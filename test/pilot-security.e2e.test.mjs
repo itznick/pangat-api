@@ -7,6 +7,7 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import pg from 'pg';
+import { tableKey } from './support/table-key.mjs';
 
 const API = process.env.UAT_API || 'http://localhost:4000/api/v1';
 const DB = process.env.DATABASE_URL || 'postgres://postgres:pg@localhost:5432/pangat';
@@ -30,7 +31,7 @@ async function tenant(tag) {
   const menu = (await call('GET', `/menu/public/${slug}`)).data;
   return { slug, token: r.data.accessToken, id: r.data.outlet.id, email: `o-${tag}-${run}@example.com`, item: menu.items[0] };
 }
-const order = (t) => call('POST', '/orders', { headers: { 'x-idempotency-key': `sc-${run}-${++seq}` }, body: { restaurantSlug: t.slug, orderType: 'DINE_IN', tableNumber: '01', paymentMethod: 'PAY_AT_COUNTER', items: [{ menuItemId: t.item.id, name: t.item.name, price: Number(t.item.price), quantity: 1 }] } });
+const order = async (t) => call('POST', '/orders', { headers: { 'x-idempotency-key': `sc-${run}-${++seq}` }, body: { restaurantSlug: t.slug, orderType: 'DINE_IN', tableNumber: '01', tableKey: await tableKey(t.slug, '01'), paymentMethod: 'PAY_AT_COUNTER', items: [{ menuItemId: t.item.id, name: t.item.name, price: Number(t.item.price), quantity: 1 }] } });
 let A; let B;
 before(async () => { await db.connect(); A = await tenant('a'); B = await tenant('b'); });
 after(async () => { await db.end(); });
@@ -41,7 +42,7 @@ describe('Input validation and mass assignment', () => {
     assert.equal(r.status, 400);
   });
   it('a guest cannot choose their own price or mark their own order paid', async () => {
-    const r = await call('POST', '/orders', { headers: { 'x-idempotency-key': `sc-${run}-p` }, body: { restaurantSlug: A.slug, orderType: 'DINE_IN', tableNumber: '01', paymentMethod: 'PAY_AT_COUNTER', items: [{ menuItemId: A.item.id, name: A.item.name, price: 0.01, quantity: 1 }] } });
+    const r = await call('POST', '/orders', { headers: { 'x-idempotency-key': `sc-${run}-p` }, body: { restaurantSlug: A.slug, orderType: 'DINE_IN', tableNumber: '01', tableKey: await tableKey(A.slug, '01'), paymentMethod: 'PAY_AT_COUNTER', items: [{ menuItemId: A.item.id, name: A.item.name, price: 0.01, quantity: 1 }] } });
     assert.equal(r.status, 201, JSON.stringify(r.body));
     assert.equal(Number(r.data.totalAmount) > 1, true, 'the server priced it from the menu');
     assert.notEqual(r.data.paymentStatus, 'PAID');

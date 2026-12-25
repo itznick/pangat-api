@@ -7,6 +7,7 @@ import { after, before, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import pg from 'pg'
+import { tableKey } from './support/table-key.mjs';
 
 const API = process.env.UAT_API || 'http://localhost:4000/api/v1'
 const db = new pg.Client({ connectionString: process.env.DATABASE_URL })
@@ -147,7 +148,7 @@ describe('platform administrators', () => {
     const slug = `lsec-off-${uid()}`
     assert.equal((await signup({ slug })).status, 201)
     const outlet = (await db.query('SELECT r.id, r.slug, m.id AS item FROM restaurants r JOIN menu_items m ON m.restaurant_id = r.id WHERE r.slug = $1 LIMIT 1', [slug])).rows[0]
-    const order = () => call('POST', '/orders', { headers: { 'x-idempotency-key': crypto.randomUUID() }, body: { restaurantSlug: outlet.slug, orderType: 'DINE_IN', tableNumber: 'T01', items: [{ menuItemId: outlet.item, quantity: 1 }], paymentMethod: 'PAY_AT_COUNTER' } })
+    const order = async () => call('POST', '/orders', { headers: { 'x-idempotency-key': crypto.randomUUID() }, body: { restaurantSlug: outlet.slug, orderType: 'DINE_IN', tableNumber: 'T01', tableKey: await tableKey(outlet.slug, 'T01'), items: [{ menuItemId: outlet.item, quantity: 1 }], paymentMethod: 'PAY_AT_COUNTER' } })
     const set = (isActive) => call('POST', `/admin/outlets/${outlet.id}/status`, { token, body: { isActive, reason: 'closed for good' } })
     const first = await order()
     assert.equal(first.status, 201, first.message)

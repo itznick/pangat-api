@@ -25,6 +25,7 @@ import { UuidInputGuard } from '../common/guards/uuid-input.guard.js';
 import { Roles } from '../common/decorators/roles.decorator.js';
 import { StaffRole } from '../common/enums/index.js';
 import { matchTable } from '../tables/table-lookup.js';
+import { sameSecret } from '../common/security/same-secret.js';
 import { publicMenuCache } from '../common/cache/ttl-cache.js';
 
 @Controller('menu')
@@ -32,15 +33,19 @@ export class MenuController {
   constructor(private readonly menuService: MenuService) {}
 
   /**
-   * Public endpoint for diners scanning QR codes. With ?table=, `tableNumber` is the outlet's own name for that table, or null when it
-   * has no such table, so the guest hears about a wrong QR code before choosing food. The outlet's table list itself is never sent.
+   * Public endpoint for diners scanning QR codes. With ?table= and the key from the QR code (?k=), `tableNumber` is the outlet's own name
+   * for that table; otherwise it is null and `tableCheck` says why, so the guest hears about it before choosing food. Neither the
+   * outlet's table list nor any key is ever sent.
    */
   @Get('public/:restaurantSlug')
-  async getPublicMenu(@Param('restaurantSlug') restaurantSlug: string, @Query('table') table?: string) {
+  async getPublicMenu(@Param('restaurantSlug') restaurantSlug: string, @Query('table') table?: string, @Query('k') key?: string) {
     // 3 s cache + coalescing: a burst of QR scans costs one database read. Any write clears it (see main.ts).
     const cached = await publicMenuCache.wrap(restaurantSlug, () => this.menuService.getPublicMenu(restaurantSlug));
     const { tables, ...menu } = cached as Awaited<ReturnType<MenuService['getPublicMenu']>>;
-    const data = table ? { ...menu, tableNumber: matchTable(tables, table)?.tableNumber ?? null } : menu;
+    if (!table) return withMessage(menu, 'Public menu retrieved successfully');
+    const found = matchTable(tables, table);
+    const tableCheck = !found ? 'UNKNOWN_TABLE' : sameSecret(key, found.qrToken) ? 'OK' : 'WRONG_KEY';
+    const data = { ...menu, tableNumber: tableCheck === 'OK' ? found!.tableNumber : null, tableCheck };
     return withMessage(data, 'Public menu retrieved successfully');
   }
 

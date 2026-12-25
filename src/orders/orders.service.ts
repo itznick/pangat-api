@@ -27,6 +27,7 @@ import { Order } from './entities/order.entity.js';
 import { OrderItem, SelectedModifierSnapshot } from './entities/order-item.entity.js';
 import { Restaurant } from '../restaurants/entities/restaurant.entity.js';
 import { matchTable } from '../tables/table-lookup.js';
+import { guestVerificationChannel, readGuestProof } from '../guest-verification/guest-proof.js';
 import { Table } from '../tables/entities/table.entity.js';
 import { MenuItem } from '../menu/entities/menu-item.entity.js';
 import { Modifier } from '../menu/entities/modifier.entity.js';
@@ -52,6 +53,8 @@ import { InventoryService } from '../inventory/inventory.service.js';
 /** Public ordering needs no sign-in, so a flood from one place must not drown an outlet's kitchen. Real service never comes near these. */
 const outletOrderLimiter = new SlidingWindowLimiter(Number(process.env.PUBLIC_ORDER_BURST_PER_OUTLET) || 60, 5 * 60_000);
 const tableOrderLimiter = new SlidingWindowLimiter(Number(process.env.PUBLIC_ORDER_BURST_PER_TABLE) || 6, 5 * 60_000);
+/** A takeaway or delivery has no table, so the person is counted instead. */
+const guestOrderLimiter = new SlidingWindowLimiter(Number(process.env.PUBLIC_ORDER_BURST_PER_GUEST) || 6, 5 * 60_000);
 
 /** Set by the payments module on start-up. Orders never import payments, so there is no circular dependency. */
 export interface OnlineRefunder {
@@ -89,7 +92,7 @@ export class OrdersService {
   /**
    * What the guest asked for, reduced to what matters and hashed: the same idempotency key with the same request is a retry
    * (the original order is returned); the same key with a DIFFERENT request is a conflict. Prices and names sent by the client
-   * are ignored (the server recomputes them), so they never affect the hash.
+   * are ignored (the server recomputes them), so they never affect the hash. Neither do the table key and the guest's proof.
    */
   static requestHashOf(dto: CreateOrderDto): string {
     const norm = {
@@ -141,7 +144,6 @@ export class OrdersService {
       throw new BadRequestException('Order must contain at least one item');
     }
 
-    // Flood protection (see limiter definitions above)
     const tooBusy = () => new HttpException('This outlet is receiving a very high number of orders right now. Please ask a staff member to take your order.', HttpStatus.TOO_MANY_REQUESTS);
     // Staff of this outlet (a walk-in taken at the counter) are not guests, so the guest flood limits do not apply to them (T-094)
     const outletStaff = Boolean(staffUser && staffUser.role && staffUser.role !== StaffRole.CHEF && (
@@ -149,11 +151,9 @@ export class OrdersService {
       (!staffUser.restaurantId && staffUser.organizationId && staffUser.organizationId === restaurant.organizationId)
     ));
     if (!outletStaff) {
-      // Is the guest at the restaurant? Before the flood limits, so refused attempts from elsewhere never use up the outlet's allowance
+      // Is the guest at the restaurant? (The flood limits are counted at the very end, so refused attempts never use up the allowance.)
       const here = checkGeofence(resolveOperations(restaurant.operations).geofence, dto.orderType || OrderType.DINE_IN, dto.location);
       if (!here.ok) throw new ForbiddenException({ message: here.message, code: here.code });
-      if (!outletOrderLimiter.allow(restaurant.id)) throw tooBusy();
-      if (dto.tableNumber && !tableOrderLimiter.allow(`${restaurant.id}:${String(dto.tableNumber).trim().toUpperCase()}`)) throw tooBusy();
     }
 
     // Platform-wide switch (incident response) and per-restaurant feature access
@@ -221,6 +221,16 @@ export class OrdersService {
       if (!table) {
         throw new BadRequestException(`Table '${dto.tableNumber}' does not exist in restaurant '${restaurant.name}'`);
       }
+      // The number alone proves nothing: anyone can change T01 to T02 in the address bar. The key is only in that table's own QR code.
+      if (!outletStaff) {
+        const secret = await this.tableRepo.findOne({ where: { id: table.id }, select: { id: true, qrToken: true } });
+        if (!sameSecret(dto.tableKey, secret?.qrToken)) {
+          throw new ForbiddenException({
+            message: 'Please scan the QR code on your table again. This link cannot order for this table. If it does not work, ask a staff member to take your order.',
+            code: 'TABLE_KEY_INVALID',
+          });
+        }
+      }
       finalTableNumber = table.tableNumber;
     } else {
       // TAKEAWAY or DELIVERY must NOT require or assign a table
@@ -232,8 +242,12 @@ export class OrdersService {
 
     // Validation for Takeaway and Delivery customer details
     // DPDP: personal details are only collected from someone who has accepted the privacy notice, and we keep the proof
-    const hasPersonalData = Boolean(dto.customerName?.trim() || dto.customerPhone?.trim() || dto.deliveryAddress?.trim());
-    if (hasPersonalData && dto.consentAccepted !== true) {
+    // A guest who confirmed a code accepted the notice before it was sent. Their confirmed contact is the one that counts.
+    const verifyBy = outletStaff ? null : guestVerificationChannel();
+    const guest = verifyBy ? readGuestProof(dto.verificationToken, restaurant.id) : null;
+    const typedPersonalData = Boolean(dto.customerName?.trim() || dto.customerPhone?.trim() || dto.deliveryAddress?.trim());
+    const hasPersonalData = typedPersonalData || Boolean(guest);
+    if (typedPersonalData && dto.consentAccepted !== true) {
       throw new BadRequestException('Please accept the Privacy Notice to continue. We use your name and phone only to prepare and deliver your order.');
     }
     // A parcel taken at the counter by staff needs no guest name: the counter hands it over in person (T-094)
@@ -245,7 +259,7 @@ export class OrdersService {
       if (!dto.customerName || !dto.customerName.trim()) {
         throw new BadRequestException('Customer name is required for delivery orders');
       }
-      if (!dto.customerPhone || !dto.customerPhone.trim()) {
+      if (!verifyBy && !dto.customerPhone?.trim()) {
         throw new BadRequestException('Customer contact phone is required for delivery orders');
       }
       if (!dto.deliveryAddress || !dto.deliveryAddress.trim()) {
@@ -260,7 +274,7 @@ export class OrdersService {
       }
     }
     // The column holds 15 characters: a number typed with extra spaces or hyphens ("+91 987 654 3210") is kept without them
-    let customerPhone = dto.customerPhone?.trim() || null;
+    let customerPhone = guest?.phone ?? (dto.customerPhone?.trim() || null);
     if (customerPhone && customerPhone.length > 15) customerPhone = customerPhone.replace(/[ -]/g, '');
     if (customerPhone && customerPhone.length > 15) throw new BadRequestException('Enter a valid phone number');
 
@@ -292,6 +306,17 @@ export class OrdersService {
       });
     }
 
+    // Last of all, once the order itself is fine: who is ordering? Nothing is stored and the kitchen hears nothing until they are confirmed.
+    if (verifyBy && !guest) {
+      throw new ForbiddenException({ message: 'Please confirm it is you with the code we send you. Your order goes to the kitchen right after.', code: 'VERIFICATION_REQUIRED' });
+    }
+    // Flood protection (see limiter definitions above)
+    if (!outletStaff) {
+      if (!outletOrderLimiter.allow(restaurant.id)) throw tooBusy();
+      if (table && !tableOrderLimiter.allow(table.id)) throw tooBusy();
+      if (guest && !table && !guestOrderLimiter.allow(`${restaurant.id}:${guest.email}`)) throw tooBusy();
+    }
+
     // High-Entropy IDs: Replace enumerable sequential/4-digit IDs with high-entropy tracking token
     const trackingToken = crypto.randomBytes(24).toString('hex');
     const orderId = `ORD-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
@@ -310,6 +335,9 @@ export class OrdersService {
       consentAt: hasPersonalData ? new Date() : null,
       customerName: dto.customerName ? dto.customerName.trim() : null,
       customerPhone,
+      customerEmail: guest?.email ?? null,
+      contactVerifiedAt: guest ? new Date() : null,
+      contactChannel: guest ? verifyBy : null,
       deliveryAddress: dto.deliveryAddress ? dto.deliveryAddress.trim() : null,
       deliveryInstructions: dto.deliveryInstructions ? dto.deliveryInstructions.trim() : null,
       deliveryFee: totals.deliveryFee,

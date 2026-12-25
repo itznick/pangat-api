@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import pg from 'pg';
 import { io } from 'socket.io-client';
+import { tableKey } from './support/table-key.mjs';
 
 const API = process.env.UAT_API || 'http://localhost:4000/api/v1';
 const WS = API.replace(/\/api\/v1$/, '');
@@ -408,7 +409,7 @@ describe('Order lifecycle, money and ERP links', () => {
     const table = (await call('GET', `/tables?restaurantSlug=${A.slug}`, { token: A.token })).data.find((t) => t.status === 'VACANT');
     // UPI is offered to guests only after the OWNER confirms the outlet's own UPI ID (pilot safety rule)
     assert.equal((await call('POST', `/restaurants/${A.outlet.id}/upi/confirm`, { token: A.token, body: { vpa: 'shop@upi' } })).status, 201);
-    const r = await placeOrder(A.slug, [it0], { orderType: 'DINE_IN', tableNumber: table.tableNumber, customerName: undefined, paymentMethod: 'UPI_INSTANT' });
+    const r = await placeOrder(A.slug, [it0], { orderType: 'DINE_IN', tableNumber: table.tableNumber, tableKey: await tableKey(A.slug, table.tableNumber), customerName: undefined, paymentMethod: 'UPI_INSTANT' });
     assert.equal(r.status, 201, JSON.stringify(r.body));
     const id = r.data.id;
     assert.equal((await call('GET', `/tables/${table.id}`, { token: A.token })).data.status, 'PREPPING');

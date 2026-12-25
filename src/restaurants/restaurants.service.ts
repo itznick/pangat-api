@@ -598,7 +598,7 @@ export class RestaurantsService {
       { key: 'hours', label: 'Opening hours', required: true, source: 'MANUAL', status: manual('hoursReviewed') ? 'DONE' : 'TODO', hint: 'Review the weekly hours so guests are not accepted when you are closed.', link: '/admin/settings' },
       { key: 'menu', label: 'Menu has items', required: true, source: 'AUTO', status: items >= 1 ? 'DONE' : 'TODO', hint: items >= 1 ? `${items} item${items === 1 ? '' : 's'} available.` : 'Add at least one available menu item.', link: '/admin/menu' },
       { key: 'tables', label: 'Tables created', required: true, source: 'AUTO', status: tables >= 1 ? 'DONE' : 'TODO', hint: tables >= 1 ? `${tables} table${tables === 1 ? '' : 's'}.` : 'Create your tables so each gets its own QR code.', link: '/admin/tables' },
-      { key: 'qr', label: 'QR codes printed and placed on tables', required: true, source: 'MANUAL', status: manual('qrPlaced') ? 'DONE' : 'TODO', hint: 'Print each table QR, place it, and scan one with a guest phone to check it opens your menu.', link: '/admin/tables' },
+      { key: 'qr', label: 'QR codes printed and placed on tables', required: true, source: 'MANUAL', status: manual('qrPlaced') ? 'DONE' : ob.qrReprint ? 'ATTENTION' : 'TODO', hint: ob.qrReprint && !manual('qrPlaced') ? 'Your old QR cards still show the menu but no longer take table orders: each table now has its own secure code. Print new cards, replace the old ones, and scan one to check it.' : 'Print each table QR, place it, and scan one with a guest phone to check it opens your menu.', link: '/admin/tables' },
       {
         key: 'payments', label: 'Payment methods ready', required: true, source: 'AUTO',
         status: !upiOn ? 'DONE' : r.upiVpaConfirmedAt ? 'DONE' : 'ATTENTION',

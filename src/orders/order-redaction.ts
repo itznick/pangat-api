@@ -39,3 +39,17 @@ export function redactForKitchen<T extends Record<string, any>>(order: T): T {
 
 export const redactOrdersFor = <T extends Record<string, any>>(user: any, orders: T[]): T[] =>
   isKitchenOnly(user) ? orders.map(redactForKitchen) : orders;
+
+/**
+ * What the order room and the review endpoint may tell the person who placed the order: their order, without the outlet's own record
+ * (owner's email and phone, tax details, an unconfirmed UPI ID, internal rules) and without our bookkeeping and staff ids (T-018).
+ */
+const GUEST_HIDDEN = ['idempotencyKey', 'requestHash', 'version', 'dispatchedByStaffId', 'cancelledByStaffId', 'refundedByStaffId', 'refundReason'] as const;
+
+export function redactForGuest<T extends Record<string, any>>(order: T): T {
+  if (!order || typeof order !== 'object') return order;
+  const out: Record<string, any> = { ...order };
+  for (const k of GUEST_HIDDEN) delete out[k];
+  if (out.restaurant && typeof out.restaurant === 'object') out.restaurant = { name: out.restaurant.name, slug: out.restaurant.slug };
+  return out as T;
+}

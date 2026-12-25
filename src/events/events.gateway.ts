@@ -1,4 +1,6 @@
-import { redactForKitchen } from '../orders/order-redaction.js';
+import { redactForGuest, redactForKitchen } from '../orders/order-redaction.js';
+import { sameSecret } from '../common/security/same-secret.js';
+import { resolvePlatformPermissions } from '../platform/permissions.js';
 import {
   WebSocketGateway,
   WebSocketServer,
@@ -13,7 +15,6 @@ import { Logger, OnModuleDestroy } from '@nestjs/common';
 
 import { JwtService } from '@nestjs/jwt';
 import { DataSource } from 'typeorm';
-import * as crypto from 'crypto';
 import { Restaurant } from '../restaurants/entities/restaurant.entity.js';
 import { Order } from '../orders/entities/order.entity.js';
 import { Staff } from '../auth/entities/staff.entity.js';
@@ -45,6 +46,9 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
    * Cost: one entitlement lookup per ORGANISATION with kitchen sockets and one batched staff lookup per pass, never one per socket or event.
    */
   private readonly kitchenSockets = new Map<string, { orgId: string; userId: string; iat: number; role: string }>();
+  /** Every socket that got into an outlet or order room as STAFF. Those rooms carry customers' names and phone numbers, so a dismissed
+   *  employee's open tab must lose them too, not only the kitchen feed. */
+  private readonly staffSockets = new Map<string, { userId: string; iat: number; restaurantId: string | null }>();
   private readonly timers: NodeJS.Timeout[] = [];
   private pending = new Set<string | null>();
   private debounce: NodeJS.Timeout | null = null;
@@ -113,19 +117,26 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
     }
   }
 
-  /** Deactivated, deleted or password-changed accounts lose the kitchen feed too (one batched query for all tracked sockets). */
+  /** Deactivated, deleted, moved or password-changed accounts lose every live feed (one batched query for all tracked sockets). */
   private async revalidateStaff() {
-    if (this.kitchenSockets.size === 0) return;
-    const ids = [...new Set([...this.kitchenSockets.values()].map((v) => v.userId))];
-    const rows: Array<{ id: string; is_active: boolean; password_changed_at: Date | null }> = await this.dataSource.query(
-      'SELECT id, is_active, password_changed_at FROM staff WHERE id = ANY($1::uuid[])',
+    if (this.staffSockets.size === 0) return;
+    const ids = [...new Set([...this.staffSockets.values()].map((v) => v.userId))];
+    const rows: Array<{ id: string; is_active: boolean; password_changed_at: Date | null; role: string; restaurant_id: string | null }> = await this.dataSource.query(
+      'SELECT id, is_active, password_changed_at, role, restaurant_id FROM staff WHERE id = ANY($1::uuid[])',
       [ids],
     );
     const byId = new Map(rows.map((r) => [r.id, r]));
-    for (const [sid, meta] of [...this.kitchenSockets.entries()]) {
+    for (const [sid, meta] of [...this.staffSockets.entries()]) {
       const r = byId.get(meta.userId);
-      const stale = !r || r.is_active === false || (r.password_changed_at && meta.iat && meta.iat < Math.floor(new Date(r.password_changed_at).getTime() / 1000));
-      if (stale) this.revokeKitchen(sid, 'ACCOUNT');
+      // moved to another outlet: the old outlet's feed is not theirs any more
+      const stale = !r || r.is_active === false || (r.restaurant_id ?? null) !== meta.restaurantId || (r.password_changed_at && meta.iat && meta.iat < Math.floor(new Date(r.password_changed_at).getTime() / 1000));
+      if (!stale && r!.role !== 'CHEF') continue;
+      // (an account that is now a kitchen account keeps the kitchen feed but not the rooms with customer details)
+      const socket = this.server?.sockets?.sockets?.get(sid);
+      for (const room of [...(socket?.rooms ?? [])]) if (room.startsWith('admin:') || room.startsWith('order:') || (stale && !this.kitchenSockets.has(sid) && room.startsWith('kds:'))) socket!.leave(room);
+      if (!stale) continue;
+      this.staffSockets.delete(sid);
+      if (this.kitchenSockets.has(sid)) this.revokeKitchen(sid, 'ACCOUNT');
     }
   }
 
@@ -166,6 +177,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
   handleDisconnect(client: Socket) {
     this.connectedClients.delete(client.id);
     this.kitchenSockets.delete(client.id);
+    this.staffSockets.delete(client.id);
     for (const [slug, sockets] of this.outletRooms.entries()) {
       sockets.delete(client.id);
       if (sockets.size === 0) {
@@ -179,7 +191,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
   private async canJoinOutlet(client: Socket, slug: string): Promise<boolean> {
     const user = client.data?.user;
     if (!user) return false;
-    if (user.isPlatformAdmin) return true;
+    if (user.isPlatformAdmin) return Boolean(user.canViewMerchants);
     const outlet = await this.dataSource.getRepository(Restaurant).findOne({ where: { slug } });
     if (!outlet) return false;
     if (user.restaurantId && user.restaurantId === outlet.id) return true;
@@ -193,6 +205,14 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
     const staff = await this.dataSource.getRepository(Staff).findOne({ where: { id: user.id } });
     if (!staff || staff.isActive === false) return false;
     if (staff.passwordChangedAt && user.iat && user.iat < Math.floor(staff.passwordChangedAt.getTime() / 1000)) return false;
+    // Rights come from the account as it is NOW, like on every HTTP request, not from the token (a role changed since is in force at once)
+    user.role = staff.role;
+    user.restaurantId = staff.restaurantId ?? null;
+    user.organizationId = staff.organizationId ?? null;
+    user.isPlatformAdmin = Boolean(staff.isPlatformAdmin || staff.role === 'PLATFORM_SUPER_ADMIN');
+    // Opening a restaurant's console is a separate platform permission (see platform-merchant-access.ts); the live feed is that console
+    const perms = user.isPlatformAdmin ? resolvePlatformPermissions(staff.platformRole, staff.platformPermissions) : [];
+    user.canViewMerchants = perms.includes('merchant.view') || perms.includes('merchant.operate');
     return true;
   }
 
@@ -222,6 +242,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
     }
     const room = `${kind}:${slug}`;
     client.join(room);
+    this.staffSockets.set(client.id, { userId: client.data.user.id, iat: client.data.user.iat, restaurantId: client.data.user.restaurantId });
     if (kitchenOrg) {
       const u = client.data.user;
       this.kitchenSockets.set(client.id, { orgId: kitchenOrg, userId: u.id, iat: u.iat, role: u.role });
@@ -269,16 +290,13 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
     const order = await this.dataSource.getRepository(Order).findOne({ where: { id: orderId } });
     if (!order) return { status: 'denied', reason: 'unauthorized' };
 
-    let allowed = false;
-    const given = String(data?.token || '');
-    if (order.trackingToken && given.length === order.trackingToken.length) {
-      allowed = crypto.timingSafeEqual(Buffer.from(given), Buffer.from(order.trackingToken));
-    }
-    // The order room carries the full, unredacted order: the kitchen role (which is redacted by design) never gets in through its staff
+    let allowed = sameSecret(data?.token, order.trackingToken);
+    const asStaff = !allowed;
+    // The order room carries the customer's details and amounts: the kitchen role (which is redacted by design) never gets in through its staff
     // credentials; diners still get in with the order's private tracking token.
-    if (!allowed && client.data?.user && client.data.user.role !== 'CHEF' && (await this.stillValid(client))) {
+    if (!allowed && client.data?.user && (await this.stillValid(client)) && client.data.user.role !== 'CHEF') {
       const u = client.data.user;
-      if (u.isPlatformAdmin || u.restaurantId === order.restaurantId) {
+      if (u.isPlatformAdmin ? u.canViewMerchants : u.restaurantId === order.restaurantId) {
         allowed = true;
       } else if (u.role === 'SUPER_OWNER' && u.organizationId) {
         const outlet = await this.dataSource.getRepository(Restaurant).findOne({ where: { id: order.restaurantId } });
@@ -286,6 +304,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
       }
     }
     if (!allowed) return { status: 'denied', reason: 'unauthorized' };
+    if (asStaff) this.staffSockets.set(client.id, { userId: client.data.user.id, iat: client.data.user.iat, restaurantId: client.data.user.restaurantId });
     const room = `order:${orderId}`;
     client.join(room);
     return { status: 'joined', room };
@@ -302,7 +321,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
 
   emitOrderStatus(orderId: string, status: string, order: any, restaurantSlug?: string) {
     const room = `order:${orderId}`;
-    this.server.to(room).emit('order:status', { orderId, status, order });
+    this.server.to(room).emit('order:status', { orderId, status, order: redactForGuest(order) });
     // Also emit to KDS and Admin rooms
     const rawSlug = restaurantSlug || order?.restaurant?.slug;
     if (rawSlug) {
@@ -322,7 +341,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
       settledAt,
       order,
     };
-    this.server.to(room).emit('order:paid', payload);
+    this.server.to(room).emit('order:paid', { ...payload, order: redactForGuest(order) });
     const rawSlug = restaurantSlug || order?.restaurant?.slug;
     if (rawSlug) {
       const cleanSlug = rawSlug.trim().toLowerCase();
@@ -334,7 +353,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
 
   emitOrderUpdated(orderId: string, order: any, restaurantSlug?: string) {
     const room = `order:${orderId}`;
-    this.server.to(room).emit('order:updated', { orderId, order });
+    this.server.to(room).emit('order:updated', { orderId, order: redactForGuest(order) });
     const rawSlug = restaurantSlug || order?.restaurant?.slug;
     if (rawSlug) {
       const cleanSlug = rawSlug.trim().toLowerCase();

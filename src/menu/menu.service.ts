@@ -216,13 +216,13 @@ export class MenuService {
     }
     const categoryBefore = category.name;
     const sortBefore = category.sortOrder;
-    if (dto.name !== undefined) {
+    if (dto.name != null) {
       const name = dto.name.trim();
       if (!name) throw new BadRequestException('Category name cannot be empty');
       category.name = name;
     }
     const before = { name: categoryBefore, sortOrder: sortBefore };
-    if (dto.sortOrder !== undefined) category.sortOrder = dto.sortOrder;
+    if (dto.sortOrder != null) category.sortOrder = dto.sortOrder;
     return this.categoryRepo.manager.transaction(async (em) => {
       const persisted = await em.getRepository(MenuCategory).save(category);
       await this.audit(em, category.restaurantId, 'MENU_CATEGORY', category.id, 'CATEGORY_UPDATED', actor, { before, after: { name: persisted.name, sortOrder: persisted.sortOrder } });
@@ -241,6 +241,7 @@ export class MenuService {
     if (!restaurant) {
       throw new NotFoundException('Restaurant not found for category');
     }
+    if (!dto.name.trim()) throw new BadRequestException('Category name cannot be empty');
 
     const category = this.categoryRepo.create({
       name: dto.name.trim(),
@@ -289,6 +290,7 @@ export class MenuService {
       throw new NotFoundException('Restaurant not found for menu item');
     }
 
+    if (!dto.name.trim()) throw new BadRequestException('The dish needs a name');
     await this.assertCategory(dto.categoryId, restaurant.id);
 
     const item = this.menuItemRepo.create({
@@ -425,17 +427,18 @@ export class MenuService {
       throw new ForbiddenException('Access denied: Menu item does not belong to authorized restaurant');
     }
 
+    if (dto.name != null && !dto.name.trim()) throw new BadRequestException('The dish needs a name');
     const before = { name: item.name, price: Number(item.price), categoryId: item.categoryId, isVeg: item.isVeg, isAvailable: item.isAvailable, description: item.description };
-    if (dto.name !== undefined) item.name = dto.name;
+    if (dto.name != null) item.name = dto.name.trim();
     if (dto.description !== undefined) item.description = dto.description;
-    if (dto.price !== undefined) item.price = dto.price;
-    if (dto.categoryId !== undefined) {
+    if (dto.price != null) item.price = dto.price;
+    if (dto.categoryId != null) {
       await this.assertCategory(dto.categoryId, item.restaurantId);
       item.categoryId = dto.categoryId;
     }
-    if (dto.isVeg !== undefined) item.isVeg = dto.isVeg;
+    if (dto.isVeg != null) item.isVeg = dto.isVeg;
     if (dto.imageUrl !== undefined) item.imageUrl = dto.imageUrl;
-    if (dto.isAvailable !== undefined) {
+    if (dto.isAvailable != null) {
       item.isAvailable = dto.isAvailable;
       item.autoDisabled = false;
     }

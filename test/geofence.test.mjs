@@ -102,7 +102,7 @@ describe('Geofence: placing an order', () => {
     const table = { id: 't1', restaurantId: 'r1', tableNumber: 'T01', status: 'VACANT' };
     const saved = [];
     const orders = { findOne: async ({ where }) => saved.find((o) => o.idempotencyKey === where.idempotencyKey) ?? null, create: (x) => x, save: async (x) => { saved.push(x); return x; } };
-    const ds = { transaction: async (cb) => cb({ getRepository: () => orders }) };
+    const ds = { transaction: async (cb) => cb({ getRepository: () => orders, query: async () => [] }) };
     const s = new OrdersService(orders, { create: (x) => x }, { findOne: async () => outlet }, { findOne: async () => table, find: async () => [table], save: async (t) => t }, { findOne: async () => dish }, {}, { emitNewOrder() {}, emitTableStatus() {} }, {}, ds);
     return { s, saved };
   }

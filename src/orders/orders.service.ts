@@ -1,4 +1,5 @@
 import { SlidingWindowLimiter } from '../common/security/sliding-window.js';
+import { sameSecret } from '../common/security/same-secret.js';
 import { issueBillNumber, issueCreditNote } from '../billing/document-numbers.js';
 import { PRIVACY_POLICY_VERSION } from '../platform/compliance.js';
 import { assertPlatformMerchantAccess } from '../common/guards/platform-merchant-access.js';
@@ -15,7 +16,7 @@ import {
 import { checkGeofence } from '../restaurants/geofence.js';
 import { getOrderingStatus, resolveOperations, upiOffered } from '../restaurants/operations.js';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource, EntityManager } from 'typeorm';
+import { Repository, DataSource, EntityManager, In, Not } from 'typeorm';
 import { appliedServiceRate, computeTotals, fromPaise, gstRateForBill, offeredServiceRate, serviceChargeIncluded, taxSplitForCredit, toPaise, verifyModifiers } from './order-pricing.js';
 import { InsufficientStockException } from '../inventory/insufficient-stock.exception.js';
 
@@ -256,6 +257,10 @@ export class OrdersService {
         throw new BadRequestException('Cash on Delivery (COD) is only available for delivery orders.');
       }
     }
+    // The column holds 15 characters: a number typed with extra spaces or hyphens ("+91 987 654 3210") is kept without them
+    let customerPhone = dto.customerPhone?.trim() || null;
+    if (customerPhone && customerPhone.length > 15) customerPhone = customerPhone.replace(/[ -]/g, '');
+    if (customerPhone && customerPhone.length > 15) throw new BadRequestException('Enter a valid phone number');
 
     // Server-Side Verification: Do NOT trust client-supplied item names, prices, or modifier amounts.
     // Every dish and add-on is reloaded from the database (this outlet's, available, not deleted) and priced in whole paise.
@@ -302,7 +307,7 @@ export class OrdersService {
       consentVersion: hasPersonalData ? PRIVACY_POLICY_VERSION : null,
       consentAt: hasPersonalData ? new Date() : null,
       customerName: dto.customerName ? dto.customerName.trim() : null,
-      customerPhone: dto.customerPhone ? dto.customerPhone.trim() : null,
+      customerPhone,
       deliveryAddress: dto.deliveryAddress ? dto.deliveryAddress.trim() : null,
       deliveryInstructions: dto.deliveryInstructions ? dto.deliveryInstructions.trim() : null,
       deliveryFee: totals.deliveryFee,
@@ -330,6 +335,11 @@ export class OrdersService {
     let savedOrder: Order;
     try {
       savedOrder = await this.dataSource.transaction(async (em) => {
+        // Hold the table for the length of the order: a table being removed at this moment waits, sees the order and stays (see TablesService.remove)
+        if (table) {
+          const gone = await em.query('SELECT 1 AS gone WHERE NOT EXISTS (SELECT 1 FROM tables WHERE id = $1 FOR KEY SHARE)', [table.id]);
+          if (gone.length) throw new BadRequestException(`Table '${table.tableNumber}' was just removed. Please ask the staff for help.`);
+        }
         const persisted = await em.getRepository(Order).save(order);
         if (this.inventoryService && deductStock) {
           await this.inventoryService.deductInventoryForOrder(
@@ -474,8 +484,8 @@ export class OrdersService {
       return [];
     }
 
-    const page = Math.max(1, filters?.page || 1);
-    const limit = Math.min(100, Math.max(1, filters?.limit || 50));
+    const page = Math.min(1_000_000, Math.max(1, Math.trunc(filters?.page || 1)));
+    const limit = Math.min(100, Math.max(1, Math.trunc(filters?.limit || 50)));
     const skip = (page - 1) * limit;
 
     const query = this.orderRepo
@@ -543,10 +553,11 @@ export class OrdersService {
    * Same access rules as the order itself: staff of the outlet, or the diner holding the tracking token. The kitchen role never gets bills.
    */
   async getBill(idOrToken: string, token: string | undefined, user?: any) {
-    if (user && user.role === StaffRole.CHEF && !user.isPlatformAdmin) {
+    const authorised: any = await this.findOrderForCaller(idOrToken, token, user);
+    // (the kitchen role's own dinner bill, opened with its tracking token, comes back as the guest projection and is fine)
+    if (user && user.role === StaffRole.CHEF && !user.isPlatformAdmin && authorised.restaurantId) {
       throw new ForbiddenException('Bills are not available to the kitchen role');
     }
-    const authorised: any = await this.findOrderForCaller(idOrToken, token, user);
     // A guest with a tracking link is authorised against a restricted projection that has no outlet or tax-document fields. The bill needs the
     // full record, so load it (authorisation has already passed: this is the same order the caller proved they may see).
     const order: any = authorised.restaurantId
@@ -627,8 +638,12 @@ export class OrdersService {
       throw new NotFoundException('Order not found');
     }
 
+    // Whoever presents the private tracking token is looking at their own order, even in a browser that is also signed in to a console
+    // (an owner trying their own QR code, a cook of another restaurant having dinner): they get the guest's view, not a refusal.
+    const isTokenMatch = sameSecret(cleanIdentifier, order.trackingToken) || sameSecret(cleanToken, order.trackingToken);
+
     // 1. Authenticated Staff Access
-    if (user) {
+    if (user && !isTokenMatch) {
       const isPlatformAdmin =
         user.isPlatformAdmin === true || user.role === StaffRole.PLATFORM_SUPER_ADMIN;
       if (isPlatformAdmin) {
@@ -649,10 +664,6 @@ export class OrdersService {
 
     // 2. Unauthenticated Diner Tracking Access:
     // Requires exact match with high-entropy tracking token to prevent sequential/enumerable order scraping.
-    const isTokenMatch =
-      order.trackingToken &&
-      (cleanIdentifier === order.trackingToken || cleanToken === order.trackingToken);
-
     if (!isTokenMatch) {
       // Non-disclosing 404 to block order enumeration attacks
       throw new NotFoundException('Order not found');
@@ -720,12 +731,8 @@ export class OrdersService {
     expectedRestaurantId?: string,
   ): Promise<Order> {
     const order = await this.findOne(id);
-    const given = (token || '').trim();
-    const ok =
-      Boolean(order.trackingToken) &&
-      given.length === order.trackingToken!.length &&
-      crypto.timingSafeEqual(Buffer.from(given), Buffer.from(order.trackingToken!));
-    if (!ok || (expectedRestaurantId && order.restaurantId !== expectedRestaurantId)) {
+    const given = String(token || '').trim();
+    if (!sameSecret(given, order.trackingToken) || (expectedRestaurantId && order.restaurantId !== expectedRestaurantId)) {
       throw new NotFoundException('Order not found'); // non-disclosing
     }
     if (order.orderStatus === OrderStatus.CANCELLED) {
@@ -735,11 +742,14 @@ export class OrdersService {
     if (!Number.isFinite(rating)) throw new BadRequestException('A rating from 1 to 5 is required');
     order.feedback = {
       rating: Math.min(5, Math.max(1, Math.round(rating))),
-      tags: Array.isArray(dto.tags) ? dto.tags.slice(0, 8).map((t) => String(t).slice(0, 40)) : [],
-      comment: dto.comment ? String(dto.comment).slice(0, 500) : undefined,
+      tags: Array.isArray(dto.tags) ? dto.tags.filter((t) => typeof t === 'string').slice(0, 8).map((t) => t.slice(0, 40)) : [],
+      comment: typeof dto.comment === 'string' && dto.comment ? dto.comment.slice(0, 500) : undefined,
       submittedAt: new Date().toISOString(),
     };
-    return this.orderRepo.save(order);
+    // Only the review column: saving the whole order would write back the status and payment read above, undoing a payment or a kitchen
+    // update that landed in between (the guest is asked for a review at the very moment the bill is paid)
+    await this.orderRepo.update({ id: order.id }, { feedback: order.feedback });
+    return order;
   }
 
   async updateStatus(
@@ -1209,6 +1219,24 @@ export class OrdersService {
     return o.paymentStatus === PaymentStatus.PAID && o.orderStatus === OrderStatus.COMPLETED;
   }
 
+  /**
+   * A Razorpay refund waits for Razorpay while its transaction (and database connection) is open. At most this many at a time, so a slow
+   * gateway or a burst of refunds can never take the whole connection pool and stop ordering for everybody.
+   */
+  private razorpaySlots = 3;
+  private readonly razorpayQueue: Array<() => void> = [];
+  private async withRazorpaySlot<T>(work: () => Promise<T>): Promise<T> {
+    if (this.razorpaySlots > 0) this.razorpaySlots--;
+    else await new Promise<void>((resolve) => this.razorpayQueue.push(resolve));
+    try {
+      return await work();
+    } finally {
+      const next = this.razorpayQueue.shift();
+      if (next) next();
+      else this.razorpaySlots++;
+    }
+  }
+
   async processRefund(
     id: string,
     dto: ProcessRefundDto,
@@ -1225,27 +1253,14 @@ export class OrdersService {
       .update(JSON.stringify({ m: dto.refundMethod, a: dto.amount ?? null, r: String(dto.reason || '').trim(), p: dto.refundMethod === 'RAZORPAY' ? '' : String(dto.providerReference || '').trim() }))
       .digest('hex');
 
-    // Refund an online payment back to the customer through the restaurant's own Razorpay account. This runs BEFORE the credit note, so
-    // it is checked first; Razorpay's idempotency key makes a retried request return the same refund, so nothing is ever refunded twice.
-    if (dto.refundMethod === 'RAZORPAY') {
-      if (!this.onlinePayments) throw new BadRequestException('Refunding through Razorpay is not available.');
-      const replay = (await this.orderRepo.manager.query('SELECT 1 FROM order_refunds WHERE order_id = $1 AND idempotency_key = $2', [order.id, dto.idempotencyKey]))[0];
-      if (!replay) {
-        if (!OrdersService.canRefund(order)) {
-          throw new BadRequestException(`Cannot process refund for order with payment status ${order.paymentStatus}. A paid order is refunded by cancelling it, or directly once it has been served.`);
-        }
-        const refundable = Math.max(0, Math.round((Number(order.totalAmount) - Number(order.refundAmount || 0)) * 100) / 100);
-        const wanted = dto.amount !== undefined ? Math.round(Number(dto.amount) * 100) / 100 : refundable;
-        if (wanted <= 0 || wanted > refundable) throw new BadRequestException(`Requested refund amount ₹${wanted.toFixed(2)} exceeds maximum refundable amount of ₹${refundable.toFixed(2)}.`);
-        dto = { ...dto, amount: wanted, providerReference: await this.onlinePayments.refundForOrder(order.id, wanted, dto.idempotencyKey) };
-      }
-    }
+    if (dto.refundMethod === 'RAZORPAY' && !this.onlinePayments) throw new BadRequestException('Refunding through Razorpay is not available.');
 
     // ONE transaction: lock the order, claim the idempotency key in the database, re-check the refundable amount on the locked row,
     // issue the credit note, update the order and write the audit record. Two simultaneous requests are serialised by the lock, and the
     // UNIQUE (order_id, idempotency_key) constraint makes "one refund per key" a database fact. A rolled-back request leaves no credit note
     // number, no refund row and no audit record behind.
-    return this.orderRepo.manager.transaction(async (em) => {
+    let replayed = false;
+    const settle = () => this.orderRepo.manager.transaction(async (em) => {
       const locked = await this.lockOrder(em, order.id);
 
       // Idempotent replay: the key was already used on this order
@@ -1257,6 +1272,7 @@ export class OrdersService {
             code: 'IDEMPOTENCY_KEY_REUSED',
           });
         }
+        replayed = true;
         return locked; // same key, same refund: the original result, nothing new happens
       }
 
@@ -1281,11 +1297,17 @@ export class OrdersService {
         );
       }
 
+      // Send an online payment back through the restaurant's own Razorpay account. Done while the order is LOCKED: a cash refund (or another
+      // Razorpay refund) of the same money waits, then sees this one, so the guest can never be paid back twice. If anything after this fails,
+      // nothing is recorded on the order, and the next attempt picks up the refund Razorpay already made (see refundForOrder).
+      let providerReference = dto.providerReference || null;
+      if (dto.refundMethod === 'RAZORPAY') providerReference = await this.onlinePayments!.refundForOrder(locked.id, refundAmount, dto.idempotencyKey);
+
       // Claim the key (a concurrent duplicate cannot get past the lock above, and the constraint is the second line of defence)
       const claimed = await em.query(
         `INSERT INTO order_refunds (order_id, restaurant_id, idempotency_key, request_hash, method, amount, reason, provider_reference, requested_by)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (order_id, idempotency_key) DO NOTHING RETURNING id`,
-        [locked.id, locked.restaurantId, dto.idempotencyKey, requestHash, dto.refundMethod, refundAmount, dto.reason, dto.providerReference || null, staffUser?.id || null],
+        [locked.id, locked.restaurantId, dto.idempotencyKey, requestHash, dto.refundMethod, refundAmount, dto.reason, providerReference, staffUser?.id || null],
       );
       if (!claimed.length) return locked; // lost a race that the lock should have prevented: the winner's result stands
 
@@ -1319,12 +1341,16 @@ export class OrdersService {
           refundMethod: dto.refundMethod,
           refundAmount,
           totalRefunded: nextTotalRefunded,
-          providerReference: dto.providerReference || null,
+          providerReference,
           finalPaymentStatus: persisted.paymentStatus,
         },
       }, em);
       return persisted;
     });
+    const refunded = dto.refundMethod === 'RAZORPAY' ? await this.withRazorpaySlot(settle) : await settle();
+    // Other screens of the outlet (and the guest's) must not go on offering a refund that has been made
+    if (!replayed) this.eventsGateway.emitOrderUpdated(refunded.id, refunded, refunded.restaurant?.slug ?? order.restaurant?.slug);
+    return refunded;
   }
 
   /**
@@ -1356,6 +1382,8 @@ export class OrdersService {
    */
   async setServiceCharge(idOrToken: string, include: boolean, token?: string, user?: any): Promise<any> {
     if (typeof include !== 'boolean') throw new BadRequestException('Say whether the service charge is included (true or false).');
+    // The guest's own screen always sends the tracking token: a console session in the same browser does not make it a staff change
+    if (user && token && (await this.orderRepo.findOne({ where: { trackingToken: token } }))) user = undefined;
     if (user) {
       const isPlatformAdmin = user.isPlatformAdmin === true || user.role === StaffRole.PLATFORM_SUPER_ADMIN;
       if (isPlatformAdmin || !OrdersService.SERVICE_CHARGE_ROLES.includes(user.role)) {
@@ -1428,13 +1456,19 @@ export class OrdersService {
     return saved;
   }
 
-  async markPaid(id: string, authorizedRestaurantId?: string, actor?: any): Promise<Order> {
+  /**
+   * `online` is given only by the online-payments module: the captured payment that settles this bill. It is checked on the LOCKED order,
+   * because the bill may have changed, or been paid at the counter, after the module looked at it. A payment that does not settle the
+   * bill is refused with a ConflictException, and the module sends the money back.
+   */
+  async markPaid(id: string, authorizedRestaurantId?: string, actor?: any, online?: { paymentId: string; amountPaise: number }): Promise<Order> {
     const order = await this.findOne(id);
     if (authorizedRestaurantId && order.restaurantId !== authorizedRestaurantId) {
       throw new ForbiddenException('Access denied: Order does not belong to authorized restaurant');
     }
 
-    if (order.orderStatus === OrderStatus.CANCELLED) {
+    // (for an online payment the locked order below decides: it may be the very payment that was settled before the order was cancelled)
+    if (order.orderStatus === OrderStatus.CANCELLED && !online) {
       throw new BadRequestException('Cannot mark a CANCELLED order as paid.');
     }
     // Separation of duties: a steward takes orders; settling money is the cashier's, manager's or owner's job
@@ -1451,6 +1485,18 @@ export class OrdersService {
     const saved = await this.orderRepo.manager.transaction(async (em) => {
       const locked = await this.lockOrder(em, order.id);
       restaurantSlug = locked.restaurant?.slug ?? restaurantSlug;
+      if (online && locked.paymentStatus !== PaymentStatus.PENDING) {
+        // Razorpay's webhook and the guest's browser both report the same payment: the second report must not send the money back
+        const settledByThis = await em.query(
+          `SELECT 1 FROM audit_logs WHERE entity_type = 'ORDER' AND entity_id = $1 AND action = 'PAYMENT_MARKED_PAID' AND metadata->>'onlinePaymentId' = $2 LIMIT 1`,
+          [locked.id, online.paymentId],
+        );
+        if (settledByThis.length) {
+          replay = true;
+          return locked;
+        }
+        if (locked.paymentStatus === PaymentStatus.PAID) throw new ConflictException('the order was already paid');
+      }
       if (locked.orderStatus === OrderStatus.CANCELLED) {
         throw new BadRequestException('Cannot mark a CANCELLED order as paid.');
       }
@@ -1466,7 +1512,15 @@ export class OrdersService {
       ) {
         throw new BadRequestException('This order has already been refunded and cannot be marked as paid.');
       }
+      if (online && Math.round(Number(locked.totalAmount) * 100) !== online.amountPaise) {
+        throw new ConflictException('the order total changed after payment started; please pay the new total');
+      }
       const previous = locked.paymentStatus;
+      // The order records how it was REALLY paid: a guest who chose online but handed cash to the cashier must count as cash in the reports
+      if (online) locked.paymentMethod = PaymentMethod.ONLINE;
+      else if (locked.paymentMethod === PaymentMethod.ONLINE) {
+        locked.paymentMethod = locked.orderType === OrderType.DELIVERY ? PaymentMethod.COD : PaymentMethod.PAY_AT_COUNTER;
+      }
       locked.paymentStatus = PaymentStatus.PAID;
       locked.settledAt = new Date();
       // The legal bill number is issued with the payment, in the same transaction (see billing/document-numbers.ts)
@@ -1481,7 +1535,7 @@ export class OrdersService {
         staffName: actor?.name,
         staffRole: actor?.role,
         staffEmail: actor?.email,
-        metadata: { from: previous, method: locked.paymentMethod, amount: locked.totalAmount, billNumber: locked.billNumber },
+        metadata: { from: previous, method: locked.paymentMethod, amount: locked.totalAmount, billNumber: locked.billNumber, ...(online ? { onlinePaymentId: online.paymentId } : {}) },
       }, em);
       return persisted;
     });
@@ -1516,7 +1570,10 @@ export class OrdersService {
       where: {
         restaurantId: order.restaurantId,
         tableNumber: order.tableNumber,
+        // open orders only: a busy table has thousands of closed ones, and this runs on every status change
+        orderStatus: Not(In([OrderStatus.COMPLETED, OrderStatus.CANCELLED])),
       },
+      loadEagerRelations: false,
     });
 
     const activeOrders = allTableOrders.filter(

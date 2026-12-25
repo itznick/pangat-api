@@ -18,7 +18,7 @@ function setup(delay = {}) {
     }),
   }
   const gateway = Object.create(EventsGateway.prototype)
-  Object.assign(gateway, { dataSource, logger: { log() {}, warn() {} }, outletRooms: new Map(), kitchenSockets: new Map(), connectedClients: new Set() })
+  Object.assign(gateway, { dataSource, logger: { log() {}, warn() {} }, outletRooms: new Map(), kitchenSockets: new Map(), staffSockets: new Map(), connectedClients: new Set() })
   const rooms = new Set(['sock', 'order:1'])
   const client = {
     id: 'sock', rooms, join: (r) => rooms.add(r), leave: (r) => rooms.delete(r),

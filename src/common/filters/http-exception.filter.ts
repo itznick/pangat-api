@@ -29,6 +29,8 @@ const DATABASE_INPUT_ERRORS: Record<string, { status: number; message: string }>
   '22003': { status: HttpStatus.BAD_REQUEST, message: 'One of the numbers sent is out of range' },
   '22007': { status: HttpStatus.BAD_REQUEST, message: 'One of the dates sent is not valid' },
   '22008': { status: HttpStatus.BAD_REQUEST, message: 'One of the dates sent is not valid' },
+  '22021': { status: HttpStatus.BAD_REQUEST, message: 'One of the values sent has characters we cannot store' },
+  '22P05': { status: HttpStatus.BAD_REQUEST, message: 'One of the values sent has characters we cannot store' },
   '23505': { status: HttpStatus.CONFLICT, message: 'That already exists. Reload the page and try again.' },
 };
 

@@ -21,7 +21,7 @@ import { EditOrderItemsDto } from './dto/edit-order-items.dto.js';
 import { ProcessRefundDto } from './dto/process-refund.dto.js';
 import { SetServiceChargeDto } from './dto/set-service-charge.dto.js';
 import { IdempotencyGuard } from '../common/guards/idempotency.guard.js';
-import { isKitchenOnly, redactForKitchen, redactOrdersFor } from './order-redaction.js';
+import { isKitchenOnly, redactForGuest, redactForKitchen, redactOrdersFor } from './order-redaction.js';
 import { withMessage } from '../common/interceptors/response.interceptor.js';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { RolesGuard } from '../common/guards/roles.guard.js';
@@ -101,7 +101,7 @@ export class OrdersController {
     @Query('token') queryToken?: string,
   ) {
     const updated = await this.ordersService.submitFeedback(id, dto, dto?.token || queryToken);
-    return withMessage(updated, 'Customer feedback recorded successfully');
+    return withMessage(redactForGuest(updated), 'Customer feedback recorded successfully');
   }
 
   /** KDS & Live status advance: Allowed for Chefs, Stewards, Managers, Owners */

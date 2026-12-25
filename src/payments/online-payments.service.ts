@@ -26,7 +26,7 @@ import { PartnerApiError, PartnerClient } from './partner.client.js';
 import { onlineOffered } from './online-offered.js';
 import { rowsOf } from './db.js';
 import { AuditService } from '../audit/audit.service.js';
-import { OrderStatus, PaymentMethod, PaymentStatus } from '../common/enums/index.js';
+import { OrderStatus, PaymentStatus } from '../common/enums/index.js';
 import { PlatformEventsService } from '../platform/events.service.js';
 
 /** The automated "staff member" behind a payment that Razorpay confirmed. */
@@ -173,8 +173,18 @@ export class OnlinePaymentsService implements OnModuleInit, OnlineRefunder {
       case 'captured':
         return this.finalize(op, String(payment.id));
       case 'authorized': {
+        // "authorized" is often old news: Razorpay sends the event next to "captured", in any order, and the browser and the webhook arrive
+        // together. A payment we already hold is only finished off, never captured again (Razorpay refuses that).
+        if (!['CREATED', 'FAILED'].includes(op.status)) return this.finalize(op, String(payment.id));
         // Razorpay accounts that do not auto-capture leave the money authorized until we capture it
-        const captured = await this.accounts.withAccessToken(op.organizationId, (t) => this.partner.capturePayment(t, String(payment.id), Number(op.amountPaise)));
+        const captured = await this.accounts.withAccessToken(op.organizationId, (t) =>
+          this.partner.capturePayment(t, String(payment.id), Number(op.amountPaise)).catch(async (e) => {
+            if (!(e instanceof PartnerApiError) || e.auth || e.status !== 400) throw e;
+            // Refused: usually because the other path captured it a moment ago. Razorpay's own record decides.
+            const now = await this.partner.fetchPayment(t, String(payment.id));
+            if (now?.status !== 'captured') throw e;
+            return now;
+          }));
         return captured?.status === 'captured' ? this.finalize(op, String(payment.id)) : this.view(op, order, true);
       }
       case 'failed': {
@@ -207,14 +217,13 @@ export class OnlinePaymentsService implements OnModuleInit, OnlineRefunder {
     if (claimed.length === 0) {
       // Already handled. If an earlier attempt claimed the payment but stopped before the order was marked paid, finish that now.
       if (fresh.status === 'CAPTURED' && order.paymentStatus === PaymentStatus.PENDING && order.orderStatus !== OrderStatus.CANCELLED) {
-        if (Math.round(Number(order.totalAmount) * 100) === Number(fresh.amountPaise)) await this.markOrderPaid(fresh, order);
-        else await this.refundUnwanted(fresh, 'Payment arrived but the order total changed after payment started');
+        await this.settleOrRefund(fresh, order);
       }
-      return this.view(fresh, (await this.orderRepo.findOne({ where: { id: op.orderId } })) ?? order);
+      return this.view((await this.repo.findOne({ where: { id: op.id } })) ?? fresh, (await this.orderRepo.findOne({ where: { id: op.orderId } })) ?? order);
     }
 
     // Is this money still wanted? Another payment already settled the order, it was paid at the counter, or it was cancelled.
-    const other = rowsOf(await this.ds.query(`SELECT 1 FROM order_payments WHERE order_id = $1 AND id <> $2 AND status IN ('CAPTURED','PARTIALLY_REFUNDED','REFUNDED') LIMIT 1`, [op.orderId, op.id]));
+    const other = rowsOf(await this.ds.query(`SELECT 1 FROM order_payments WHERE order_id = $1 AND id <> $2 AND status IN ('CAPTURED','PARTIALLY_REFUNDED','REFUNDED') AND failure_reason IS NULL LIMIT 1`, [op.orderId, op.id])); // one with a reason was sent back by us and settled nothing
     // Staff may have changed the items after the guest opened the payment window: a payment for an old total must never settle the bill
     const totalChanged = Math.round(Number(order.totalAmount) * 100) !== Number(fresh.amountPaise);
     if (order.orderStatus === OrderStatus.CANCELLED || order.paymentStatus !== PaymentStatus.PENDING || other.length > 0 || totalChanged) {
@@ -226,23 +235,26 @@ export class OnlinePaymentsService implements OnModuleInit, OnlineRefunder {
       await this.refundUnwanted(fresh, `Payment arrived but ${why}`);
       return this.view((await this.repo.findOne({ where: { id: op.id } })) ?? fresh, order, false, `This order could not take the payment (${why}). It is being refunded.`);
     }
-    try {
-      await this.markOrderPaid(fresh, order);
-    } catch (e) {
-      if (e instanceof BadRequestException || e instanceof ConflictException) {
-        await this.refundUnwanted(fresh, `Order could not be marked paid: ${(e as Error).message}`);
-      } else {
-        throw e; // transient: the claim stays CAPTURED, and the webhook retry or the guest's next check completes the order
-      }
-    }
+    const refusal = await this.settleOrRefund(fresh, order);
     const done = (await this.repo.findOne({ where: { id: op.id } })) ?? fresh;
-    return this.view(done, (await this.orderRepo.findOne({ where: { id: op.orderId } })) ?? order);
+    return this.view(done, (await this.orderRepo.findOne({ where: { id: op.orderId } })) ?? order, false, refusal ? `This order could not take the payment (${refusal}). It is being refunded.` : undefined);
+  }
+
+  /** Mark the order paid with this payment, or send the money back when the order, looked at under its lock, can no longer take it. Returns why. */
+  private async settleOrRefund(op: OrderPayment, order: Order): Promise<string | null> {
+    try {
+      await this.markOrderPaid(op, order);
+      return null;
+    } catch (e) {
+      // anything else is transient: the claim stays CAPTURED, and the webhook retry or the guest's next check completes the order
+      if (!(e instanceof BadRequestException || e instanceof ConflictException)) throw e;
+      await this.refundUnwanted(op, `Payment arrived but ${(e as Error).message}`);
+      return (e as Error).message;
+    }
   }
 
   private async markOrderPaid(op: OrderPayment, order: Order) {
-    // the order records HOW it was paid
-    await this.ds.query(`UPDATE orders SET payment_method = $2 WHERE id = $1 AND payment_status = 'PENDING'`, [order.id, PaymentMethod.ONLINE]);
-    await this.orders.markPaid(order.id, undefined, SYSTEM_ACTOR);
+    await this.orders.markPaid(order.id, undefined, SYSTEM_ACTOR, { paymentId: String(op.razorpayPaymentId), amountPaise: Number(op.amountPaise) });
     await this.audit.record({
       restaurantId: order.restaurantId, entityType: 'ORDER', entityId: order.id, action: 'ONLINE_PAYMENT_CAPTURED',
       staffName: SYSTEM_ACTOR.name, staffRole: SYSTEM_ACTOR.role, metadata: { razorpayPaymentId: op.razorpayPaymentId, amountPaise: Number(op.amountPaise), method: op.method },
@@ -259,7 +271,9 @@ export class OnlinePaymentsService implements OnModuleInit, OnlineRefunder {
 
   /** Captured money the order cannot take: send it back automatically and tell an operator either way. */
   private async refundUnwanted(op: OrderPayment, reason: string) {
-    await this.repo.update({ id: op.id }, { status: 'NEEDS_REFUND', failureReason: reason.slice(0, 300) });
+    // Only the first report of the payment sends it back; a second one arriving late must not reopen a refund that is already done
+    const mine = await this.repo.update({ id: op.id, status: 'CAPTURED' }, { status: 'NEEDS_REFUND', failureReason: reason.slice(0, 300) });
+    if (mine.affected === 0) return;
     try {
       const refundId = await this.refundPayment(op, Number(op.amountPaise), `auto-${op.id}`);
       await this.events?.emit('PAYMENT_FAILED', 'WARNING', 'An online payment was refunded automatically', `Order ${op.orderId}: ${reason}. Refund ${refundId} was issued to the customer.`, { organizationId: op.organizationId }).catch(() => undefined);

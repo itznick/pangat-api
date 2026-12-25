@@ -1416,13 +1416,19 @@ export class OrdersService {
     return saved;
   }
 
-  async markPaid(id: string, authorizedRestaurantId?: string, actor?: any): Promise<Order> {
+  /**
+   * `online` is given only by the online-payments module: the captured payment that settles this bill. It is checked on the LOCKED order,
+   * because the bill may have changed, or been paid at the counter, after the module looked at it. A payment that does not settle the
+   * bill is refused with a ConflictException, and the module sends the money back.
+   */
+  async markPaid(id: string, authorizedRestaurantId?: string, actor?: any, online?: { paymentId: string; amountPaise: number }): Promise<Order> {
     const order = await this.findOne(id);
     if (authorizedRestaurantId && order.restaurantId !== authorizedRestaurantId) {
       throw new ForbiddenException('Access denied: Order does not belong to authorized restaurant');
     }
 
-    if (order.orderStatus === OrderStatus.CANCELLED) {
+    // (for an online payment the locked order below decides: it may be the very payment that was settled before the order was cancelled)
+    if (order.orderStatus === OrderStatus.CANCELLED && !online) {
       throw new BadRequestException('Cannot mark a CANCELLED order as paid.');
     }
     // Separation of duties: a steward takes orders; settling money is the cashier's, manager's or owner's job
@@ -1439,6 +1445,18 @@ export class OrdersService {
     const saved = await this.orderRepo.manager.transaction(async (em) => {
       const locked = await this.lockOrder(em, order.id);
       restaurantSlug = locked.restaurant?.slug ?? restaurantSlug;
+      if (online && locked.paymentStatus !== PaymentStatus.PENDING) {
+        // Razorpay's webhook and the guest's browser both report the same payment: the second report must not send the money back
+        const settledByThis = await em.query(
+          `SELECT 1 FROM audit_logs WHERE entity_type = 'ORDER' AND entity_id = $1 AND action = 'PAYMENT_MARKED_PAID' AND metadata->>'onlinePaymentId' = $2 LIMIT 1`,
+          [locked.id, online.paymentId],
+        );
+        if (settledByThis.length) {
+          replay = true;
+          return locked;
+        }
+        if (locked.paymentStatus === PaymentStatus.PAID) throw new ConflictException('the order was already paid');
+      }
       if (locked.orderStatus === OrderStatus.CANCELLED) {
         throw new BadRequestException('Cannot mark a CANCELLED order as paid.');
       }
@@ -1454,7 +1472,15 @@ export class OrdersService {
       ) {
         throw new BadRequestException('This order has already been refunded and cannot be marked as paid.');
       }
+      if (online && Math.round(Number(locked.totalAmount) * 100) !== online.amountPaise) {
+        throw new ConflictException('the order total changed after payment started; please pay the new total');
+      }
       const previous = locked.paymentStatus;
+      // The order records how it was REALLY paid: a guest who chose online but handed cash to the cashier must count as cash in the reports
+      if (online) locked.paymentMethod = PaymentMethod.ONLINE;
+      else if (locked.paymentMethod === PaymentMethod.ONLINE) {
+        locked.paymentMethod = locked.orderType === OrderType.DELIVERY ? PaymentMethod.COD : PaymentMethod.PAY_AT_COUNTER;
+      }
       locked.paymentStatus = PaymentStatus.PAID;
       locked.settledAt = new Date();
       // The legal bill number is issued with the payment, in the same transaction (see billing/document-numbers.ts)
@@ -1469,7 +1495,7 @@ export class OrdersService {
         staffName: actor?.name,
         staffRole: actor?.role,
         staffEmail: actor?.email,
-        metadata: { from: previous, method: locked.paymentMethod, amount: locked.totalAmount, billNumber: locked.billNumber },
+        metadata: { from: previous, method: locked.paymentMethod, amount: locked.totalAmount, billNumber: locked.billNumber, ...(online ? { onlinePaymentId: online.paymentId } : {}) },
       }, em);
       return persisted;
     });
